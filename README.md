@@ -1,59 +1,46 @@
 # FlowShift
 
-**Engineering handoff for a small-business cash-flow planning product embedded in a bank app.**
+FlowShift is a small-business cash-flow web app being developed against Jack Henry's Banno Garden sandbox. It reads authorized account and transaction data, supports manually confirmed expenses and draft cash-flow scenarios, and provides local payment simulations. The current implementation is a local development build, not a production banking system. **No live payments or live autopilot are available.**
 
-FlowShift should tell a business owner what is safe to spend, forecast the next 14 days, protect payroll, and recommend the cheapest safe timing and rail for payments.
+## Start locally
 
-This repository intentionally contains **requirements and reference assets only**. It is not a working banking application, a payment integration, or a production-ready system. Engineers should use this handoff to build the project incrementally. No real money may move in the MVP.
+For a visual preview without a bank connection, run `npm install` followed by `npm run preview` and open `http://localhost:8081`. The preview contains no account data. For the Banno-connected build, follow the instructions below.
 
-## Read First
-
-1. [Product specification, use cases, edge cases, and acceptance criteria](PROJECT_SPEC.md)
-2. [Seven-screen visual reference and mockup corrections](docs/SCREEN_GUIDE.md)
-3. [Jack Henry documentation and integration walkthrough](docs/JACK_HENRY.md)
-4. [Engineering backlog, milestones, and definition of done](docs/ENGINEERING_PLAN.md)
-5. [Original eight-page proposal](assets/reference/flowshift-proposal-v2.pdf)
-
-## The Experience
-
-<img src="assets/reference/04-daily-plan.png" alt="FlowShift daily cash plan concept inside a banking app" width="360">
-
-The mockups are concept references, not validated financial calculations or evidence of an integration. Bank of America branding does not imply sponsorship, affiliation, or compatibility. Build with neutral institution branding unless a bank provides permission and its own design requirements. Jack Henry and payment-network names belong to their respective owners.
-
-## What Engineers Are Being Asked To Build
-
-- Permissioned sandbox balance and transaction ingestion, with an explicitly labeled synthetic-data fallback.
-- Confirmed recurring obligations, a conservative 14-day forecast, and an auditable Safe to Spend number.
-- A deterministic optimizer using OR-Tools CP-SAT for payment timing and rail recommendations.
-- Daily plan, forecast, Smart Pay, Payroll Shield, scenario comparison, rules, and Savings Receipt experiences.
-- Human-approved **simulated** execution, failure handling, and a traceable audit history.
-- Backtests and a repeatable 200-business synthetic demonstration.
-
-Live payments, real autopilot, lending, billing, and marketplace distribution are later work subject to bank approval. See the specification before estimating them.
-
-## Working Agreement
-
-Requirements marked **MUST** are acceptance requirements. **SHOULD** means preferred, with deviations documented. Proposed engineering defaults are not PM-approved business facts: resolve the decision log before a pilot. Source conflicts are called out rather than silently copied.
-
-Start with [Milestone 0](docs/ENGINEERING_PLAN.md#milestone-0-contract-and-access). Do not build every feature at once, hard-code mockup numbers, invent Jack Henry endpoints, publish credentials, or connect production payment credentials to a demo.
-
-## Public Repository Safety
-
-Only the supplied concept images, proposal, and authored documentation belong here. Do not commit customer records, developer-dashboard screenshots containing identifiers, API responses with personal data, tokens, private keys, `.env` files, or proprietary bank documentation. Public visibility is not an open-source license grant; no software or asset license is supplied by this handoff.
-
-## Publish To GitHub
-
-From this repository, after verifying the public-file list above, use an authenticated GitHub CLI in a terminal with Git write and network access:
+Follow [the Banno setup guide](docs/LOCAL_BANNO_SETUP.md). In brief, create and enroll a Garden test user, configure the external application and callback, install Node.js and Python, and run:
 
 ```sh
-gh auth status
-# Run gh auth login -h github.com if authentication needs renewal.
-git add .gitignore README.md PROJECT_SPEC.md docs assets/reference
-git commit -m "docs: add FlowShift product and engineering handoff"
-gh repo create FlowShift --public --source=. --remote=origin --push
-gh repo view --json url,visibility
+npm install
+./scripts/connect-garden.sh
 ```
 
-The create command targets the authenticated account. If that account already has a `FlowShift` repository, inspect it before choosing a new name or using an existing remote; do not overwrite it. Successful publication is confirmed only when the remote contains the files and visibility is `PUBLIC`.
+Enter the Banno sandbox credentials and a local data passphrase in the terminal prompts. Keep the passphrase safe: it unlocks the encrypted local vault and cannot be recovered by the application. Open `http://localhost:8080` and sign in through Banno. The server binds only to the local machine.
 
-Prepared October 19, 2026. Product source: supplied proposal v2 and seven supplied mockups. Official integration references were checked while preparing this handoff; verify them again when implementing.
+## Current capabilities and limits
+
+- Banno OAuth/OIDC sign-in and read-only account/transaction browsing; no bank passwords are collected by FlowShift.
+- Recurring expense entry, editing and removal; encrypted local storage; versioned reserve/approval rules and audit records.
+- Historical recurrence suggestions require owner review. A new account with too little history will not produce reliable suggestions.
+- Draft cash paths, payroll checkpoints and what-if comparisons use a manually supplied opening balance and entered expenses. These are incomplete previews, **not Safe to Spend recommendations**.
+- A CP-SAT draft optimizer, historical uncertainty and backtest components exist, but are not yet connected to a fully validated bank-data decision pipeline.
+- Hypothetical expense plans use versioned inputs and never call payment networks. Simulation approval is currently blocked until bank and forecast inputs can be verified. The savings view does not invent benefits.
+- Banno sandbox access has been confirmed for account and transaction reads. Further verification is needed for refresh, pagination, field semantics, failure handling, and the complete integrated experience.
+
+The product is unfinished: a validated conservative forecast, verified payment/rail eligibility, optimized approval-ready plans, calibrated backtests, and production security/operations are still needed. Garden is a test institution; its data is not a real business account. Production use requires institution authorization and separate review.
+
+## Checks
+
+```sh
+npm test
+.venv/bin/python -m unittest discover -s optimizer -p 'test_*.py' -v
+```
+
+Automated tests use isolated fixtures to verify calculations and authorization behavior. They do not establish forecast accuracy, Banno production access, or financial compliance.
+
+## Product references
+
+- [Product specification and calculation rules](PROJECT_SPEC.md)
+- [Engineering milestones](docs/ENGINEERING_PLAN.md)
+- [Screen reference guide](docs/SCREEN_GUIDE.md)
+- [Jack Henry integration guide](docs/JACK_HENRY.md)
+
+The mockups are visual references, not validated calculations or evidence of bank affiliation. Use neutral institution branding. The project does not include a license grant. Never commit credentials, tokens, personal financial records, raw provider responses, or `.flowshift/` vault files.

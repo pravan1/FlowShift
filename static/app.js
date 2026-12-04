@@ -1,0 +1,306 @@
+'use strict';
+const $ = selector => document.querySelector(selector);
+let csrfToken, selectedAccount, editingExpenseId = null, rulesVersion = 0, selectionVersion = 0, transactionVersion = 0, activeFilter = 'all', draftAlerts = [], lastFreshness, safetyReady = false, expiryTimer;
+const ACCOUNT_CONTROLS = '#obligation-form input, #obligation-form select, #obligation-form button, #forecast-form input, #forecast-form button, #scenario-form input, #scenario-form select, #scenario-form button, #simulation-form input, #simulation-form button, #rules-form input, #rules-form button, #suggestions-button, #audit-refresh, #receipt-export, #refresh-transactions, #refresh-accounts, #quality-check';
+function setAccountControls(enabled) { document.querySelectorAll(ACCOUNT_CONTROLS).forEach(control => { control.disabled = !enabled; }); }
+setAccountControls(false);
+function clearAccountContext() {
+  clearTimeout(expiryTimer); selectedAccount = null; safetyReady = false; editingExpenseId = null; draftAlerts = []; renderFeed(); selectionVersion++; transactionVersion++; setAccountControls(false);
+  const select = $('#account-select'); select.replaceChildren(); const option = document.createElement('option'); option.textContent = 'Connect an account'; select.append(option); select.disabled = true; select.onchange = null;
+  for (const selector of ['#transaction-list', '#obligation-list', '#suggestions-list', '#simulation-list', '#audit-list', '#payroll-list', '#forecast-rows', '#scenario-rows', '#forecast-chart', '#scenario-chart']) $(selector).replaceChildren();
+  for (const selector of ['#obligation-form', '#forecast-form', '#scenario-form', '#simulation-form', '#rules-form']) $(selector).reset();
+  $('#forecast-result').hidden = true; $('#scenario-result').hidden = true; $('#forecast-preview').hidden = true; $('#obligations').hidden = true;
+  for (const selector of ['#transaction-status', '#obligation-status', '#obligation-account', '#forecast-status', '#scenario-status', '#simulation-status', '#rules-status', '#receipt-status', '#audit-status', '#suggestions-status', '#payroll-status', '#bank-balance', '#quality-status']) $(selector).textContent = '';
+  $('#use-bank-balance').onclick = null; $('#use-bank-balance').hidden = true;
+  $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'Reconnect an account';
+  $('#overview-balance').textContent = '—'; $('#overview-expenses').textContent = '—'; $('#overview-reserve').textContent = '—'; $('#bill-count').textContent = '—'; $('#payroll-headline').textContent = 'Unavailable';
+  $('#overview-asof').textContent = 'Reconnect an account'; $('#activity-summary').textContent = 'Reconnect an account to view transactions.'; $('#status').textContent = 'Account access expired or was revoked.'; $('#connection-copy').textContent = 'Reconnect to continue.'; $('#login').hidden = false; $('#logout').hidden = true;
+}
+async function apiFetch(...args) { const response = await fetch(...args); if (response.status === 401 || response.status === 403) clearAccountContext(); return response; }
+
+const titles = { overview: 'Daily plan', forecast: 'Forecast', bills: 'Smart Pay', payroll: 'Payroll Shield', scenarios: 'What-if', savings: 'Savings receipt', rules: 'Rules & autopilot', activity: 'Account activity' };
+function showView(view) {
+  if (!titles[view]) return;
+  for (const node of document.querySelectorAll('.view')) node.hidden = node.id !== `view-${view}`;
+  for (const button of document.querySelectorAll('.nav-item')) { button.classList.toggle('active', button.dataset.view === view); button.removeAttribute('aria-current'); if (button.dataset.view === view) button.setAttribute('aria-current', 'page'); }
+  $('#page-title').textContent = titles[view];
+  if (view === 'activity' && selectedAccount) showTransactions(selectedAccount.id, selectedAccount.name);
+  if (view === 'scenarios' && selectedAccount) loadSimulations();
+  if (view === 'savings' && selectedAccount) loadReceipt();
+  window.scrollTo({ top: 0, behavior: 'auto' });
+}
+document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
+document.querySelectorAll('[data-goto]').forEach(button => button.addEventListener('click', () => showView(button.dataset.goto)));
+document.querySelector('.brand').addEventListener('click', event => { event.preventDefault(); showView('overview'); });
+function money(cents) { const abs = Math.abs(cents); return `${cents < 0 ? '-' : ''}$${Math.floor(abs / 100).toLocaleString('en-US')}.${String(abs % 100).padStart(2, '0')}`; }
+function inputCents(text) {
+  if (typeof text !== 'string' || !/^\d+(?:\.\d{1,2})?$/.test(text)) throw new Error('Enter an amount with at most two decimal places.');
+  const [whole, fraction = ''] = text.split('.'); const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+  if (cents > 1000000000000n) throw new Error('Amount is too large.'); return Number(cents);
+}
+function dollars(cents) { return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`; }
+function renderFeed() {
+  const list = $('#activity-feed'); list.replaceChildren();
+  const shown = activeFilter === 'all' || activeFilter === 'alerts' ? draftAlerts : [];
+  for (const alert of shown) { const row = document.createElement('li'), label = document.createElement('span'), button = document.createElement('button'); label.textContent = `Draft payroll risk · ${alert.date} · ${alert.shortfallCents ? `possible shortfall ${money(alert.shortfallCents)}` : `reserve gap ${money(alert.reserveGapCents)}`}`; button.className = 'link-button'; button.textContent = 'View payroll'; button.onclick = () => showView('payroll'); row.append(label, button); list.append(row); }
+  $('#feed-empty').hidden = shown.length > 0;
+  $('#feed-empty').textContent = activeFilter === 'all' ? 'No activity to show yet.' : `No ${activeFilter} to show.`;
+}
+document.querySelectorAll('[data-filter]').forEach(button => button.addEventListener('click', () => { activeFilter = button.dataset.filter; document.querySelectorAll('[data-filter]').forEach(item => { const selected = item === button; item.classList.toggle('active', selected); item.setAttribute('aria-pressed', String(selected)); }); renderFeed(); }));
+function invalidateForecast() { safetyReady = false; $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'Inputs need to be revalidated.'; draftAlerts = []; renderFeed(); $('#forecast-result').hidden = true; $('#forecast-status').textContent = 'Inputs changed. Recalculate the draft.'; $('#payroll-headline').textContent = 'Unavailable'; $('#payroll-list').replaceChildren(); $('#payroll-status').textContent = 'Inputs changed. Recalculate the draft to see potential shortfalls.'; }
+function drawChart(containerId, series) {
+  const container = $(containerId); container.replaceChildren();
+  const values = series.flatMap(line => line.days.map(day => day.closingCents));
+  if (!values.length) return;
+  let min = Math.min(...values, 0), max = Math.max(...values, 0); if (min === max) max = min + 1;
+  const padding = Math.max(1, (max - min) * .12); min -= padding; max += padding;
+  const width = 900, height = 250, left = 86, right = 20, top = 14, bottom = 35, svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg'); svg.setAttribute('viewBox', `0 0 ${width} ${height}`); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', series.length === 1 ? 'Fourteen-day draft cash path. Exact values are in the table below.' : 'Current and changed draft cash paths. Exact values are in the table below.');
+  const create = (name, attrs, text) => { const node = document.createElementNS(svgNS, name); for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value); if (text !== undefined) node.textContent = text; svg.append(node); return node; };
+  for (let i = 0; i <= 4; i++) { const y = top + (height - top - bottom) * i / 4, value = Math.round(max - (max - min) * i / 4); create('line', { x1: left, x2: width-right, y1: y, y2: y, stroke: '#e6edf7' }); create('text', { x: left-10, y: y+4, 'text-anchor': 'end', fill: '#7284a1', 'font-size': '12' }, money(value)); }
+  series.forEach((line, index) => { const points = line.days.map((day, i) => { const x = left + (width-left-right)*i / Math.max(1, line.days.length-1), y = top + (max-day.closingCents)/(max-min)*(height-top-bottom); return `${x},${y}`; }).join(' '); create('polyline', { points, fill: 'none', stroke: index ? '#e21845' : '#164ec8', 'stroke-width': '3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', ...(index ? { 'stroke-dasharray': '7 5' } : {}) }); });
+  const dates = series[0].days; for (const index of [0, 6, 13]) if (dates[index]) { const x = left + (width-left-right)*index/Math.max(1, dates.length-1); create('text', { x, y: height-9, 'text-anchor': 'middle', fill: '#7284a1', 'font-size': '12' }, dates[index].date); }
+  container.append(svg); const legend = document.createElement('div'); legend.className = 'chart-legend'; series.forEach((line, index) => { const item = document.createElement('span'); item.textContent = `${index ? '┄' : '━'} ${line.label}`; item.className = index ? 'legend-secondary' : 'legend-primary'; legend.append(item); }); container.append(legend);
+}
+
+async function init() {
+  $('#today-label').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date());
+  try {
+    const session = await (await apiFetch('/api/session')).json();
+    if (session.build !== 3) { $('#status').textContent = 'FlowShift was updated. Restart it in Terminal to use this version.'; return; }
+    if (session.preview) { $('#status').textContent = 'Website preview'; $('#connection-copy').textContent = 'Explore the interface. Start the Banno-connected server to access your accounts.'; return; }
+    if (!session.connected) { $('#status').textContent = 'Connect to Banno'; $('#login').hidden = false; return; }
+    if (!Number.isSafeInteger(session.expiresAt) || session.expiresAt <= Date.now()) { clearAccountContext(); return; }
+    expiryTimer = setTimeout(clearAccountContext, Math.min(session.expiresAt - Date.now(), 2147483647));
+    csrfToken = session.csrf; $('#status').textContent = 'Connected to Garden sandbox'; $('#connection-copy').textContent = 'Your account data is available through a read-only connection.'; $('#logout').hidden = false;
+    $('#logout').onclick = async () => { await apiFetch('/auth/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrfToken } }); location.reload(); };
+    const response = await apiFetch('/api/accounts'); const result = await response.json();
+    if (!response.ok) { $('#status').textContent = result.error || 'Unable to load accounts.'; return; }
+    await applyAccounts(result.accounts);
+  } catch (_) { $('#status').textContent = 'Could not reach FlowShift. Reload to retry.'; }
+}
+async function applyAccounts(accounts, preserve = false) {
+  const select = $('#account-select'), oldId = selectedAccount?.id; select.replaceChildren();
+  if (!accounts.length) { clearAccountContext(); $('#status').textContent = 'No accounts are available for this user.'; return; }
+  for (const account of accounts) { const option = document.createElement('option'); option.value = account.id; option.textContent = `${account.name} · ${account.subtype || account.type}`; select.append(option); }
+  select.disabled = false; select.onchange = () => selectAccount(accounts.find(account => account.id === select.value));
+  const account = accounts.find(item => item.id === oldId) || accounts[0]; select.value = account.id;
+  if (preserve && oldId === account.id) { selectedAccount = account; $('#overview-balance').textContent = account.availableBalance === null ? 'Unavailable' : account.availableBalance; lastFreshness = undefined; updateBalanceFreshness(); invalidateForecast(); }
+  else await selectAccount(account);
+}
+$('#refresh-accounts').onclick = async () => {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion, button = $('#refresh-accounts'); button.disabled = true; $('#status').textContent = 'Requesting a Banno data refresh…';
+  try {
+    const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/refresh`, { method: 'POST', headers: { 'X-CSRF-Token': csrfToken } }); const result = await response.json(); if (version !== selectionVersion) return;
+    if (!response.ok) { $('#status').textContent = result.error || 'Could not request a refresh.'; return; }
+    const accountsResponse = await apiFetch('/api/accounts'); const data = await accountsResponse.json(); if (version !== selectionVersion) return;
+    if (!accountsResponse.ok) { $('#status').textContent = data.error || 'Could not reload accounts.'; return; }
+    await applyAccounts(data.accounts, true);
+    $('#status').textContent = result.state === 'pending' ? 'Banno refresh is still pending; check the account timestamp.' : 'Banno refresh task ended; check the account timestamp.';
+  } catch (_) { if (version === selectionVersion) $('#status').textContent = 'Could not verify the refresh.'; }
+  finally { if (version === selectionVersion) button.disabled = false; }
+};
+
+async function selectAccount(account) {
+  selectedAccount = account; safetyReady = false; draftAlerts = []; renderFeed(); setAccountControls(true); const version = ++selectionVersion; transactionVersion++;
+  $('#obligations').hidden = false; $('#forecast-preview').hidden = false; $('#obligation-account').textContent = `Account: ${account.name}`;
+  resetExpenseForm(); $('#forecast-form').reset(); $('#scenario-form').reset(); $('#simulation-form').reset(); $('#rules-form').reset(); rulesVersion = 0;
+  for (const id of ['#forecast-result', '#scenario-result', '#transactions-more']) $(id).hidden = true;
+  for (const id of ['#forecast-rows', '#forecast-chart', '#scenario-rows', '#scenario-chart']) $(id).replaceChildren();
+  for (const id of ['#forecast-status', '#scenario-status', '#receipt-status']) $(id).textContent = '';
+  $('#overview-expenses').textContent = '—'; $('#overview-reserve').textContent = '—'; $('#bill-count').textContent = '—';
+  $('#payroll-headline').textContent = 'Unavailable'; $('#payroll-list').replaceChildren(); $('#payroll-status').textContent = 'Add payroll and calculate a draft forecast to see potential shortfalls. This cannot guarantee payroll funding.';
+  $('#audit-list').replaceChildren(); $('#audit-status').textContent = ''; $('#quality-status').textContent = '';
+  $('#transaction-list').replaceChildren(); $('#transaction-status').textContent = ''; $('#suggestions-list').replaceChildren(); $('#suggestions-status').textContent = ''; $('#simulation-list').replaceChildren(); $('#simulation-status').textContent = '';
+  $('#activity-summary').textContent = `View transactions for ${account.name}.`;
+  $('#overview-balance').textContent = account.availableBalance === null ? 'Unavailable' : account.availableBalance;
+  lastFreshness = undefined; updateBalanceFreshness();
+  await Promise.all([loadObligations(version), loadRules(version), loadSafety(version)]);
+  if (version !== selectionVersion) return;
+  if (!$('#view-activity').hidden) await showTransactions(account.id, account.name);
+  if (!$('#view-scenarios').hidden) await loadSimulations(version);
+  if (!$('#view-savings').hidden) await loadReceipt();
+}
+async function loadSafety(version = selectionVersion) {
+  if (!selectedAccount) return; const account = selectedAccount;
+  $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'Checking required inputs…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/safety`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok || data.status !== 'available') { safetyReady = false; $('#safety-explanation').textContent = data.reasons?.join(' ') || 'Required inputs are not yet verified.'; return; } safetyReady = true; $('#safety-amount').textContent = money(data.safeToSpendCents); $('#safety-explanation').textContent = 'Based on verified conservative checkpoints.'; }
+  catch (_) { if (version === selectionVersion) $('#safety-explanation').textContent = 'Unable to verify the required inputs.'; }
+}
+
+function updateBalanceFreshness() {
+  if (!selectedAccount) return;
+  const account = selectedAccount, fetched = Date.parse(account.fetchedDate || ''), age = Date.now() - fetched;
+  const fresh = Number.isFinite(fetched) && age >= -60000 && age <= 15 * 60 * 1000;
+  if (lastFreshness === true && !fresh) invalidateForecast();
+  if (!fresh) { safetyReady = false; $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'The bank balance is stale or unverified.'; }
+  lastFreshness = fresh;
+  $('#overview-asof').textContent = account.fetchedDate ? `${fresh ? 'Last fetched' : 'Stale or unverified · fetched'} ${new Date(account.fetchedDate).toLocaleString()}; currency unverified` : 'Fetch time or currency unavailable';
+  const balance = $('#bank-balance'), use = $('#use-bank-balance');
+  if (account.availableBalance === null) { balance.textContent = 'Banno did not provide a usable available balance.'; use.hidden = true; }
+  else { balance.textContent = `Banno-reported available balance: ${account.availableBalance}. Last fetched: ${account.fetchedDate || 'unknown'}. ${fresh ? 'Currency is not verified by this view.' : 'This balance is stale or its freshness cannot be verified.'}`; use.hidden = !fresh;
+    use.onclick = () => { if (!lastFreshness || !selectedAccount || selectedAccount.id !== account.id) return; $('#opening-balance').value = account.availableBalance; invalidateForecast(); };
+  }
+}
+setInterval(updateBalanceFreshness, 30000);
+async function loadObligations(version = selectionVersion) {
+  const account = selectedAccount; if (!account) return;
+  const message = $('#obligation-status'), list = $('#obligation-list'); list.replaceChildren(); message.textContent = 'Loading expenses…';
+  try {
+    const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/obligations`); const result = await response.json(); if (version !== selectionVersion) return;
+    if (!response.ok) { message.textContent = result.error || 'Could not load expenses.'; return; }
+    message.textContent = result.obligations.length ? `${result.obligations.length} saved expense(s).` : 'No expenses entered for this account.';
+    $('#overview-expenses').textContent = result.obligations.length; $('#bill-count').textContent = result.obligations.length;
+    const selector = $('#scenario-expense'); selector.replaceChildren(); const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = 'Choose an expense'; selector.append(placeholder);
+    for (const expense of result.obligations.filter(item => item.category !== 'payroll' && !item.managedExternally)) { const option = document.createElement('option'); option.value = expense.id; option.textContent = expense.name; selector.append(option); }
+    $('#scenario-result').hidden = true; $('#scenario-status').textContent = '';
+    for (const expense of result.obligations) {
+      const item = document.createElement('li'), label = document.createElement('span'), remove = document.createElement('button');
+      label.textContent = `${expense.name} · ${expense.category || 'other'} · ${expense.date} · ${expense.cadence || 'once'} · ${money(expense.amountCents)}${expense.category === 'payroll' ? ' · payroll protected' : expense.managedExternally ? ' · managed externally' : ''}`;
+      remove.className = 'link-button'; remove.textContent = 'Remove'; remove.setAttribute('aria-label', `Remove ${expense.name}`);
+      remove.onclick = async () => { try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/obligations/${encodeURIComponent(expense.id)}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } }); if (version !== selectionVersion) return; if (response.ok) { invalidateForecast(); await loadObligations(version); } else message.textContent = 'Could not remove the expense.'; } catch (_) { message.textContent = 'Could not remove the expense.'; } };
+      const edit = document.createElement('button'); edit.className = 'link-button'; edit.type = 'button'; edit.textContent = 'Edit'; edit.setAttribute('aria-label', `Edit ${expense.name}`);
+      edit.onclick = () => { editingExpenseId = expense.id; $('#obligation-name').value = expense.name; $('#obligation-date').value = expense.date; $('#obligation-amount').value = dollars(expense.amountCents); $('#obligation-category').value = expense.category || 'other'; $('#managed-externally').checked = !!expense.managedExternally; $('#obligation-cadence').value = expense.cadence || 'once'; $('#obligation-submit').textContent = 'Save changes'; $('#obligation-cancel').hidden = false; $('#obligation-name').focus(); };
+      const controls = document.createElement('span'); controls.className = 'row-actions'; controls.append(edit, remove); item.append(label, controls); list.append(item);
+    }
+  } catch (_) { if (version === selectionVersion) message.textContent = 'Could not load expenses.'; }
+}
+function resetExpenseForm() { editingExpenseId = null; $('#obligation-form').reset(); $('#obligation-submit').textContent = 'Add expense'; $('#obligation-cancel').hidden = true; }
+$('#obligation-cancel').onclick = resetExpenseForm;
+$('#obligation-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion;
+  const body = { name: $('#obligation-name').value, date: $('#obligation-date').value, amount: $('#obligation-amount').value, cadence: $('#obligation-cadence').value, category: $('#obligation-category').value, managedExternally: $('#managed-externally').checked };
+  const url = `/api/accounts/${encodeURIComponent(account.id)}/obligations${editingExpenseId ? `/${encodeURIComponent(editingExpenseId)}` : ''}`;
+  try { const response = await apiFetch(url, { method: editingExpenseId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#obligation-status').textContent = result.error || 'Could not add expense.'; return; } resetExpenseForm(); invalidateForecast(); await loadObligations(version); } catch (_) { if (version === selectionVersion) $('#obligation-status').textContent = 'Could not add expense.'; }
+});
+$('#quality-check').onclick = async () => {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; $('#quality-status').textContent = 'Checking available Banno transaction history…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/data-quality`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#quality-status').textContent = data.error || 'Data readiness is unavailable.'; return; }
+    $('#quality-status').textContent = `${data.eventCount} normalized transaction(s), ${data.pendingCount} pending. Unresolved checks: ${data.issues.map(issue => issue.replaceAll('_', ' ')).join(', ')}. This is not ready for a safety decision.`;
+  } catch (_) { if (version === selectionVersion) $('#quality-status').textContent = 'Data readiness is unavailable.'; }
+};
+
+async function showTransactions(id, name) {
+  const version = ++transactionVersion, message = $('#transaction-status'), list = $('#transaction-list'), more = $('#transactions-more'), seen = new Set(); let offset = 0;
+  list.replaceChildren(); more.hidden = true;
+  async function loadPage() {
+    more.disabled = true; message.textContent = `Loading transactions for ${name}…`;
+    try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(id)}/transactions?offset=${offset}`); const result = await response.json(); if (version !== transactionVersion) return; if (!response.ok) { message.textContent = result.error || 'Unable to load transactions.'; return; }
+      for (const transaction of result.transactions) { if (transaction.id && seen.has(transaction.id)) continue; if (transaction.id) seen.add(transaction.id); const item = document.createElement('li'); item.textContent = `${transaction.date || 'Date unavailable'} · ${transaction.name} · ${transaction.amount || 'Amount unavailable'}${transaction.currency ? ` ${transaction.currency}` : ''}${transaction.status ? ` · ${transaction.status}` : ''}`; list.append(item); }
+      offset += result.limit; message.textContent = list.children.length ? `${list.children.length} transaction(s) loaded for ${name}.` : `No transactions returned for ${name}.`; more.hidden = !result.mayHaveMore;
+    } catch (_) { if (version === transactionVersion) message.textContent = 'Unable to load transactions. Try again.'; } finally { if (version === transactionVersion) more.disabled = false; }
+  }
+  more.onclick = loadPage; await loadPage();
+}
+$('#refresh-transactions').onclick = () => { if (selectedAccount) showTransactions(selectedAccount.id, selectedAccount.name); };
+$('#forecast-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; $('#forecast-result').hidden = true;
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/forecast-preview`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ openingBalance: $('#opening-balance').value, startDate: $('#forecast-date').value }) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#forecast-status').textContent = data.error || 'Could not calculate the draft.'; return; }
+    const rows = $('#forecast-rows'); rows.replaceChildren(); for (const day of data.days) { const row = document.createElement('tr'), date = document.createElement('td'), balance = document.createElement('td'); date.textContent = day.date; balance.textContent = money(day.closingCents); row.append(date, balance); rows.append(row); }
+    drawChart('#forecast-chart', [{ label: 'Draft balance', days: data.days }]);
+    $('#forecast-status').textContent = `Draft low point: ${money(data.minimumCents)}. Includes ${data.eventCount} expense occurrence(s).`; $('#forecast-result').hidden = false;
+    const payrollList = $('#payroll-list'); payrollList.replaceChildren();
+    for (const item of data.payroll) { const row = document.createElement('li'); row.textContent = `${item.date} · ${item.count} payroll obligation(s) · projected balance ${money(item.projectedCents)} · possible shortfall ${money(item.shortfallCents)} · reserve gap ${money(item.reserveGapCents)}`; payrollList.append(row); }
+    draftAlerts = data.payroll.filter(item => item.shortfallCents > 0 || item.reserveGapCents > 0); renderFeed();
+    $('#payroll-headline').textContent = data.payroll.some(item => item.shortfallCents > 0) ? 'Potential risk' : 'Unverified';
+    $('#payroll-status').textContent = data.payroll.length ? 'Draft only. Other debits are assumed before payroll; unentered activity and funding times are not verified.' : 'No payroll entered in this draft. This does not establish payroll safety.';
+  } catch (_) { if (version === selectionVersion) $('#forecast-status').textContent = 'Could not calculate the draft.'; }
+});
+document.querySelectorAll('#forecast-form input').forEach(input => input.addEventListener('input', invalidateForecast));
+async function loadRules(version = selectionVersion) {
+  if (!selectedAccount) return; const account = selectedAccount; $('#rules-status').textContent = 'Loading rules…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/rules`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) throw new Error(); const rules = data.rules; rulesVersion = rules.version; $('#reserve').value = dollars(rules.reserveCents); $('#ceiling').value = dollars(rules.approvalCeilingCents); $('#aggregate-ceiling').value = dollars(rules.aggregateCeilingCents); $('#instant-cheaper').checked = rules.instantOnlyWhenCheaper; $('#overview-reserve').textContent = money(rules.reserveCents); $('#rules-status').textContent = rules.version ? 'Saved rules loaded.' : 'Set your guardrails to get started.'; } catch (_) { if (version === selectionVersion) $('#rules-status').textContent = 'Could not load rules.'; }
+}
+$('#rules-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion;
+  try { const body = { version: rulesVersion, reserveCents: inputCents($('#reserve').value), approvalCeilingCents: inputCents($('#ceiling').value), aggregateCeilingCents: inputCents($('#aggregate-ceiling').value), instantOnlyWhenCheaper: $('#instant-cheaper').checked }; const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/rules`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#rules-status').textContent = data.error || 'Could not save rules.'; return; } rulesVersion = data.rules.version; $('#overview-reserve').textContent = money(data.rules.reserveCents); invalidateForecast(); $('#rules-status').textContent = 'Rules saved for preview.'; } catch (error) { if (version === selectionVersion) $('#rules-status').textContent = error.message || 'Could not save rules.'; }
+});
+$('#suggestions-button').onclick = async () => {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; const list = $('#suggestions-list'); list.replaceChildren(); $('#suggestions-status').textContent = 'Looking at available transaction history…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/recurrence-suggestions`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#suggestions-status').textContent = data.error || 'Could not analyze history.'; return; }
+    $('#suggestions-status').textContent = data.suggestions.length ? `${data.suggestions.length} possible recurring item(s). Review before adding.` : 'No recurring patterns found in the available history.';
+    for (const suggestion of data.suggestions) {
+      const item = document.createElement('li'), label = document.createElement('span');
+      label.textContent = `${suggestion.name} · ${money(suggestion.amountCents)} · ${suggestion.cadence} · last seen ${suggestion.lastDate} · ${suggestion.confidence} confidence · not confirmed`;
+      item.append(label);
+      if (suggestion.amountCents < 0 && suggestion.nextDate) {
+        const review = document.createElement('button'); review.type = 'button'; review.className = 'link-button'; review.textContent = 'Review';
+        review.onclick = () => { $('#obligation-name').value = suggestion.name; $('#obligation-date').value = suggestion.nextDate; $('#obligation-amount').value = dollars(-suggestion.amountCents); $('#obligation-cadence').value = suggestion.cadence; $('#obligation-name').focus(); $('#suggestions-status').textContent = 'Review the prefilled expense, then select Add expense to confirm.'; };
+        item.append(review);
+      }
+      list.append(item);
+    }
+  } catch (_) { if (version === selectionVersion) $('#suggestions-status').textContent = 'Could not analyze history.'; }
+};
+$('#scenario-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; $('#scenario-result').hidden = true;
+  const body = { openingBalance: $('#scenario-balance').value, startDate: $('#scenario-start').value, obligationId: $('#scenario-expense').value, newDate: $('#scenario-date').value };
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/scenario-preview`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#scenario-status').textContent = data.error || 'Could not compare scenarios.'; return; }
+    const rows = $('#scenario-rows'); rows.replaceChildren(); for (let i = 0; i < data.baseline.days.length; i++) { const row = document.createElement('tr'); for (const value of [data.baseline.days[i].date, money(data.baseline.days[i].closingCents), money(data.scenario.days[i].closingCents)]) { const cell = document.createElement('td'); cell.textContent = value; row.append(cell); } rows.append(row); }
+    drawChart('#scenario-chart', [{ label: 'Current draft', days: data.baseline.days }, { label: 'Changed draft', days: data.scenario.days }]);
+    $('#scenario-status').textContent = data.explanation; $('#scenario-result').hidden = false;
+  } catch (_) { if (version === selectionVersion) $('#scenario-status').textContent = 'Could not compare scenarios.'; }
+});
+document.querySelectorAll('#scenario-form input, #scenario-form select').forEach(input => input.addEventListener('input', () => { $('#scenario-result').hidden = true; $('#scenario-status').textContent = 'Inputs changed. Recalculate the comparison.'; }));
+
+async function loadSimulations(version = selectionVersion) {
+  if (!selectedAccount) return; const account = selectedAccount, list = $('#simulation-list');
+  try {
+    const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/simulations`); const data = await response.json(); if (version !== selectionVersion) return;
+    if (!response.ok) { $('#simulation-status').textContent = data.error || 'Could not load simulations.'; return; }
+    list.replaceChildren();
+    for (const record of data.plans.slice().reverse()) {
+      const box = document.createElement('article'); box.className = 'simulation-card';
+      const heading = document.createElement('h4'); heading.textContent = `Hypothetical simulation · ${record.status.replaceAll('_', ' ')}`;
+      const note = document.createElement('p'); note.textContent = `Review each expense below. Expires ${new Date(record.plan.expiresAt).toLocaleString()}. No rail or fee quote is included.`;
+      box.append(heading, note); const actions = record.approval ? record.approval.actions : record.plan.actions;
+      for (const action of actions) {
+        const row = document.createElement('div'); row.className = 'simulation-row'; const label = document.createElement('span'); label.textContent = `${action.name} · ${action.date} · ${money(action.amountCents)} · ${action.status || 'proposed'}`; row.append(label);
+        if (record.approval && ['scheduled', 'unknown'].includes(action.status)) {
+          const controls = document.createElement('span'); controls.className = 'row-actions simulation-controls';
+          const outcome = document.createElement('select'); outcome.setAttribute('aria-label', `Simulated outcome for ${action.name}`);
+          const options = action.status === 'unknown' ? [['reconcile_settled', 'Reconcile as completed'], ['reconcile_failed', 'Reconcile as failed']] : [['settled', 'Completion'], ['failed', 'Failure'], ['unknown', 'Unknown']];
+          for (const [value, text] of options) { const option = document.createElement('option'); option.value = value; option.textContent = text; outcome.append(option); }
+          const run = document.createElement('button'); run.type = 'button'; run.className = 'link-button'; run.textContent = action.status === 'unknown' ? 'Reconcile' : 'Simulate'; run.disabled = action.status === 'scheduled' && (!safetyReady || !record.approvalReady);
+          const send = async chosen => { run.disabled = true; try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/simulations/${encodeURIComponent(record.id)}/actions/${encodeURIComponent(action.id)}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ outcome: chosen }) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#simulation-status').textContent = result.error || 'Could not update simulation.'; run.disabled = false; return; } $('#simulation-status').textContent = 'Simulation updated. No money moved.'; await loadSimulations(version); } catch (_) { if (version === selectionVersion) { $('#simulation-status').textContent = 'Could not update simulation.'; run.disabled = false; } } };
+          run.onclick = () => send(outcome.value); controls.append(outcome, run);
+          if (action.status === 'scheduled') { const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'link-button'; cancel.textContent = 'Cancel'; cancel.onclick = () => send('cancelled'); controls.append(cancel); }
+          row.append(controls);
+        }
+        box.append(row);
+      }
+      if (!record.approval) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'button secondary'; button.textContent = 'Approve this simulation'; button.disabled = !safetyReady || !record.approvalReady;
+        if (!safetyReady || !record.approvalReady) { const warning = document.createElement('p'); warning.textContent = 'Approval is unavailable until bank and forecast inputs are verified.'; box.append(warning); }
+        button.onclick = async () => { button.disabled = true; try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/simulations/${encodeURIComponent(record.id)}/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ planHash: record.planHash }) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#simulation-status').textContent = result.error || 'Could not approve simulation.'; button.disabled = false; return; } $('#simulation-status').textContent = 'Simulation approved. No payment was sent.'; await loadSimulations(version); } catch (_) { if (version === selectionVersion) { $('#simulation-status').textContent = 'Could not approve simulation.'; button.disabled = false; } } };
+        box.append(button);
+      }
+      list.append(box);
+    }
+  } catch (_) { if (version === selectionVersion) $('#simulation-status').textContent = 'Could not load simulations.'; }
+}
+$('#simulation-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion;
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/simulations`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ startDate: $('#simulation-date').value }) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#simulation-status').textContent = data.error || 'Could not create simulation.'; return; } $('#simulation-status').textContent = 'Simulation created for review. No money moved.'; await loadSimulations(version); } catch (_) { if (version === selectionVersion) $('#simulation-status').textContent = 'Could not create simulation.'; }
+});
+
+async function loadReceipt() {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; $('#receipt-status').textContent = 'Loading simulation results…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/receipt`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) throw new Error(); $('#receipt-status').textContent = `${data.completedActions} simulated completion(s), ${data.failedActions} failure(s), ${data.unknownActions} unknown. No savings attribution is available.`; }
+  catch (_) { if (version === selectionVersion) $('#receipt-status').textContent = 'Could not load simulation results.'; }
+}
+$('#receipt-export').onclick = async () => {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion;
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/receipt.csv`, { method: 'POST', headers: { 'X-CSRF-Token': csrfToken } }); if (version !== selectionVersion) return; if (!response.ok) throw new Error(); const blob = await response.blob(), url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = 'flowshift-simulations.csv'; link.click(); URL.revokeObjectURL(url); }
+  catch (_) { if (version === selectionVersion) $('#receipt-status').textContent = 'Could not export the simulation report.'; }
+};
+
+$('#audit-refresh').onclick = async () => {
+  if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion; $('#audit-status').textContent = 'Loading activity…';
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/audit`); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) throw new Error(); const list = $('#audit-list'); list.replaceChildren();
+    for (const event of data.events.slice().reverse()) { const row = document.createElement('li'); row.textContent = `${new Date(event.at).toLocaleString()} · ${event.type.replaceAll('.', ' ')}`; list.append(row); }
+    $('#audit-status').textContent = data.events.length ? `${data.events.length} activity event(s).` : 'No activity recorded for this account.';
+  } catch (_) { if (version === selectionVersion) $('#audit-status').textContent = 'Could not load activity.'; }
+};
+
+init();

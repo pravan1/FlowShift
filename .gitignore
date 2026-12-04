@@ -13,3 +13,6 @@ output/
 tmp/
 coverage/
 dist/
+
+# Encrypted local financial data
+.flowshift/
