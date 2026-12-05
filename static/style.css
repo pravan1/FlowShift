@@ -13,3 +13,4 @@ button:disabled{opacity:.55;cursor:not-allowed}
 
 .google-button[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .journey-card{display:flex;justify-content:space-between;gap:22px;align-items:center;margin-bottom:20px}.journey-card p:not(.eyebrow){margin:4px 0 0;max-width:570px}.journey-actions{display:flex;flex-wrap:wrap;gap:8px}.journey-actions .button{font-size:12px;white-space:nowrap}@media(max-width:1050px){.journey-card{align-items:flex-start;flex-direction:column}}
+.account-required{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:0 0 20px}.account-required-message{font-size:14px;line-height:1.5}.account-required-link{flex-shrink:0}@media(max-width:700px){.account-required{align-items:flex-start;flex-direction:column}}

@@ -12,11 +12,24 @@ document.querySelectorAll('.theme-toggle').forEach(button => button.addEventList
 function showWorkspace() { $('#sign-in-screen').hidden = true; $('.app').hidden = false; }
 function showGoogleUnavailable() { const button = $('#google-login'); button.hidden = false; button.removeAttribute('href'); button.setAttribute('aria-disabled', 'true'); }
 let csrfToken, selectedAccount, editingExpenseId = null, rulesVersion = 0, selectionVersion = 0, transactionVersion = 0, activeFilter = 'all', draftAlerts = [], lastFreshness, safetyReady = false, expiryTimer, reviewedScenario = null, assistantEnabled = false, assistantScanning = false;
+let connectionMode = 'connect';
 const ACCOUNT_CONTROLS = '#assistant-form input, #assistant-form button, #assistant-check, #notification-enable, #income-form input, #income-form select, #income-form button, #obligation-form input, #obligation-form select, #obligation-form button, #forecast-form input, #forecast-form button, #scenario-form input, #scenario-form select, #scenario-form button, #simulation-form input, #simulation-form button, #rules-form input, #rules-form button, #suggestions-button, #audit-refresh, #receipt-export, #refresh-transactions, #refresh-accounts, #quality-check';
-function setAccountControls(enabled) { document.querySelectorAll(ACCOUNT_CONTROLS).forEach(control => { control.disabled = !enabled; }); }
+for (const view of ['bills', 'forecast', 'scenarios', 'rules', 'activity']) {
+  const heading = $(`#view-${view} .section-heading`), notice = document.createElement('div'), message = document.createElement('span'), link = document.createElement('a');
+  notice.className = 'account-required notice'; notice.setAttribute('role', 'status'); message.className = 'account-required-message'; link.className = 'button secondary account-required-link';
+  notice.append(message, link); heading.after(notice);
+}
+function setAccountControls(enabled) {
+  document.querySelectorAll(ACCOUNT_CONTROLS).forEach(control => { control.disabled = !enabled; });
+  document.querySelectorAll('.account-required').forEach(notice => {
+    notice.hidden = enabled;
+    notice.querySelector('.account-required-message').textContent = connectionMode === 'preview' ? 'This is a visual preview. Open the connected app to enter and save information.' : connectionMode === 'reauth' ? 'Your account session ended. Sign in and reconnect to continue.' : 'Connect a Garden account to enter and save information.';
+    const link = notice.querySelector('.account-required-link'); link.href = connectionMode === 'preview' ? 'http://localhost:8080/' : connectionMode === 'reauth' ? '/' : '/auth/login'; link.textContent = connectionMode === 'preview' ? 'Open connected app' : connectionMode === 'reauth' ? 'Sign in again' : 'Connect bank account';
+  });
+}
 setAccountControls(false);
 function clearAccountContext() {
-  clearTimeout(expiryTimer); selectedAccount = null; reviewedScenario = null; assistantEnabled = false; safetyReady = false; editingExpenseId = null; draftAlerts = []; renderFeed(); selectionVersion++; transactionVersion++; setAccountControls(false);
+  clearTimeout(expiryTimer); selectedAccount = null; connectionMode = 'reauth'; reviewedScenario = null; assistantEnabled = false; safetyReady = false; editingExpenseId = null; draftAlerts = []; renderFeed(); selectionVersion++; transactionVersion++; setAccountControls(false);
   $('#assistant-list').replaceChildren(); $('#assistant-status').textContent = 'Connect an account to set up assistant checks.'; $('#assistant-enabled').checked = false;
   const select = $('#account-select'); select.replaceChildren(); const option = document.createElement('option'); option.textContent = 'Connect an account'; select.append(option); select.disabled = true; select.onchange = null;
   for (const selector of ['#income-list', '#transaction-list', '#obligation-list', '#suggestions-list', '#simulation-list', '#audit-list', '#payroll-list', '#forecast-rows', '#scenario-rows', '#forecast-chart', '#scenario-chart']) $(selector).replaceChildren();
@@ -27,7 +40,7 @@ function clearAccountContext() {
   $('#use-bank-balance').onclick = null; $('#use-bank-balance').hidden = true;
   $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'Reconnect an account';
   $('#overview-balance').textContent = '—'; $('#overview-expenses').textContent = '—'; $('#overview-reserve').textContent = '—'; $('#bill-count').textContent = '—'; $('#payroll-headline').textContent = 'Unavailable';
-  $('#overview-asof').textContent = 'Reconnect an account'; $('#activity-summary').textContent = 'Reconnect an account to view transactions.'; $('#status').textContent = 'Account access expired or was revoked.'; $('#connection-copy').textContent = 'Reconnect to continue.'; $('#login').hidden = false; $('#logout').hidden = true;
+  $('#overview-asof').textContent = 'Reconnect an account'; $('#activity-summary').textContent = 'Reconnect an account to view transactions.'; $('#status').textContent = 'Account access expired or was revoked.'; $('#connection-copy').textContent = 'Sign in and reconnect to continue.'; $('#login').href = '/'; $('#login').textContent = 'Sign in again'; $('#login').hidden = false; $('#logout').hidden = true;
 }
 async function apiFetch(...args) { const response = await fetch(...args); if (response.status === 401 || response.status === 403) clearAccountContext(); return response; }
 
@@ -81,12 +94,12 @@ async function init() {
   try {
     const session = await (await apiFetch('/api/session')).json();
     if (session.build !== 3) { $('#sign-in-status').textContent = 'FlowShift was updated. Restart it in Terminal to use this version.'; return; }
-    if (session.preview) { showGoogleUnavailable(); $('#sign-in-status').textContent = 'Preview mode: Google sign-in and bank connections require the configured local server.'; $('#enter-preview').hidden = false; $('#enter-preview').onclick = () => { showWorkspace(); $('#status').textContent = 'Website preview'; $('#connection-copy').textContent = 'Explore the interface. Start the Banno-connected server to access your accounts.'; }; return; }
+    if (session.preview) { connectionMode = 'preview'; setAccountControls(false); showGoogleUnavailable(); $('#sign-in-status').textContent = 'Preview mode: Google sign-in and bank connections require the configured local server.'; $('#enter-preview').hidden = false; $('#enter-preview').onclick = () => { showWorkspace(); $('#status').textContent = 'Website preview'; $('#connection-copy').textContent = 'Explore the interface. Open the connected app to enter your information.'; $('#preview-connected').hidden = false; }; return; }
     if (session.googleConfigured && !session.signedIn) { $('#sign-in-status').textContent = 'Your Google account signs you in to FlowShift. Your bank connection is a separate step.'; $('#google-login').hidden = false; return; }
     if (!session.googleConfigured && !session.connected) { showGoogleUnavailable(); $('#sign-in-status').textContent = 'Google sign-in needs Google Cloud credentials. You can connect directly to Garden in this local development build.'; $('#direct-bank-login').hidden = false; return; }
     showWorkspace();
     if (session.signedIn) { $('#signout').hidden = false; $('#signout').onclick = async () => { const response = await fetch('/auth/signout', { method: 'POST', headers: { 'X-CSRF-Token': session.appCsrf } }); if (response.ok) location.reload(); }; }
-    if (!session.connected) { $('#status').textContent = 'Connect to Banno'; $('#login').hidden = false; return; }
+    if (!session.connected) { connectionMode = 'connect'; setAccountControls(false); $('#status').textContent = 'Connect to Banno'; $('#connection-copy').textContent = 'Connect your Garden account to add expenses and use the forecast.'; $('#login').href = '/auth/login'; $('#login').textContent = 'Connect bank account'; $('#login').hidden = false; return; }
     if (!Number.isSafeInteger(session.expiresAt) || session.expiresAt <= Date.now()) { clearAccountContext(); return; }
     expiryTimer = setTimeout(clearAccountContext, Math.min(session.expiresAt - Date.now(), 2147483647));
     csrfToken = session.csrf; $('#status').textContent = 'Connected to Garden sandbox'; $('#connection-copy').textContent = 'Your account data is available through a read-only connection.'; $('#logout').hidden = false;
