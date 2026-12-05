@@ -6,6 +6,7 @@ const session = require('express-session');
 const { Issuer, generators } = require('openid-client');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
 const { parseCents } = require('./lib/money');
 const { CADENCES, occurrences } = require('./lib/recurrence');
 const { forecast } = require('./lib/forecast');
@@ -17,6 +18,8 @@ const { payrollPreview } = require('./lib/payroll');
 const { safeToSpend } = require('./lib/safety');
 const { normalizeTransactions } = require('./lib/normalize');
 const { explainScenario } = require('./lib/explain');
+const { evaluateDraft } = require('./lib/assistant');
+const { checkAssistantSessions } = require('./lib/assistant-worker');
 
 const ORIGIN = 'http://localhost:8080';
 const ENVIRONMENT = 'https://digital.garden-fi.com';
@@ -63,10 +66,11 @@ function createApp(client, vault, options = {}) {
     res.set('Content-Security-Policy', "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'");
     next();
   });
-  app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false,
+  const sessionStore = new session.MemoryStore();
+  app.use(session({ store: sessionStore, secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false,
     cookie: { httpOnly: true, sameSite: 'lax', secure: false, maxAge: 30 * 60 * 1000 } }));
   app.use(express.json({ limit: '128kb' }));
-  app.get('/api/version', (req, res) => res.json({ application: 'FlowShift', localVersion: 1 }));
+  app.get('/api/version', (req, res) => res.json({ application: 'FlowShift', localVersion: 2 }));
   app.use(express.static(path.join(__dirname, 'static'), { index: 'index.html' }));
 
   const googleSignedIn = req => Boolean(req.session.google && req.session.google.expiresAt > Date.now());
@@ -245,40 +249,71 @@ function createApp(client, vault, options = {}) {
     const user = req.session.auth.userId, account = req.params.accountId;
     const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
     const current = vault.sourceVersion(user, account);
-    res.json({ settings: vault.getAssistant(user, account), insights: vault.listInsights(user, account).map(item => ({ ...item, stale: item.sourceVersion !== current || item.forecastDigest !== last?.detail?.digest })) });
+    const draftAge = Date.now() - Date.parse(last?.at || '');
+    res.json({ settings: vault.getAssistant(user, account), insights: vault.listInsights(user, account).map(item => ({ ...item, stale: item.sourceVersion !== current || item.forecastDigest !== last?.detail?.digest || !Number.isFinite(draftAge) || draftAge < -60000 || draftAge > 86400000 })) });
   });
   app.put('/api/accounts/:accountId/assistant', authorizeAccount, (req, res) => {
-    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Choose whether automatic checks are enabled.' });
-    try { res.json({ settings: vault.setAssistant(req.session.auth.userId, req.params.accountId, req.body.enabled) }); }
+    if (typeof req.body?.enabled !== 'boolean' || (req.body.chimeEnabled !== undefined && typeof req.body.chimeEnabled !== 'boolean')) return res.status(400).json({ error: 'Choose valid assistant settings.' });
+    try { res.json({ settings: vault.setAssistant(req.session.auth.userId, req.params.accountId, req.body.enabled, req.body.chimeEnabled ?? true) }); }
     catch (_) { res.status(500).json({ error: 'Could not save assistant settings.' }); }
   });
-  app.post('/api/accounts/:accountId/assistant/scan', authorizeAccount, (req, res) => {
-    const user = req.session.auth.userId, account = req.params.accountId;
-    if (!vault.getAssistant(user, account).enabled) return res.status(409).json({ error: 'Enable automatic checks first.' });
+  function scanAssistantDraft(user, account) {
+    if (!vault.getAssistant(user, account).enabled) return { httpStatus: 409, error: 'Enable automatic checks first.' };
     const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
-    if (!last?.detail?.inputs || last.detail.sourceVersion !== vault.sourceVersion(user, account)) return res.json({ created: false, status: 'forecast_needed', message: 'Calculate a fresh draft forecast to enable checks.' });
+    const age = Date.now() - Date.parse(last?.at || '');
+    if (!last?.detail?.inputs || last.detail.sourceVersion !== vault.sourceVersion(user, account) || !Number.isFinite(age) || age < -60000 || age > 86400000) return { created: false, status: 'forecast_needed', message: 'Calculate a fresh draft forecast to enable checks.' };
     try {
       const { inputs, digest } = last.detail, rules = vault.getRules(user, account);
-      const result = forecast({ ...inputs, reserveCents: rules.reserveCents, inputsComplete: true });
-      const payroll = payrollPreview(result.days, inputs.events, rules.reserveCents);
-      const risk = payroll.find(item => item.shortfallCents > 0 || item.reserveGapCents > 0);
-      if (!risk && result.reserveGapCents === 0) return res.json({ created: false, status: 'no_risk', message: 'No reserve or payroll gap found in the last draft. It does not establish financial safety.' });
-      const kind = risk ? 'payroll' : 'reserve';
+      const result = evaluateDraft({ inputs, obligations: vault.list(user, account), reserveCents: rules.reserveCents });
+      const previous = vault.getAssistantObservation(user, account);
+      const improved = !result.needsAttention && previous?.needsAttention === true && previous.forecastDigest !== digest;
+      const observation = { forecastDigest: digest, needsAttention: result.needsAttention, minimumCents: result.minimumCents };
+      if (!result.needsAttention && !improved) {
+        if (!previous || previous.forecastDigest !== digest) vault.setAssistantObservation(user, account, observation);
+        return { created: false, status: 'no_risk', message: 'No reserve or payroll gap found in the last draft. It does not establish financial safety.' };
+      }
+      const risk = result.payrollRisk, kind = improved ? 'improved' : risk ? 'payroll' : 'reserve';
       const id = crypto.createHash('sha256').update(JSON.stringify({ digest, sourceVersion: last.detail.sourceVersion, kind })).digest('hex');
       const insight = { id, kind, status: 'pending', createdAt: new Date().toISOString(), sourceVersion: last.detail.sourceVersion, forecastDigest: digest,
-        title: risk ? 'Draft payroll funding needs review' : 'Draft reserve gap needs review',
-        detail: risk ? `Payroll on ${risk.date} may face a shortfall or reserve gap in your last draft.` : 'Your last draft falls below your entered reserve target.',
-        recommendation: 'Review the forecast and compare an expense timing change if you can safely move it. Payment dates, fees and eligibility are unverified.' };
+        title: improved ? 'Your updated draft has improved' : risk ? 'Draft payroll funding needs review' : 'Draft reserve gap needs review',
+        detail: improved ? 'The latest draft no longer shows the earlier payroll or reserve gap. The inputs may have changed; this does not guarantee funding.' : risk ? `Payroll on ${risk.date} may face a shortfall or reserve gap in your last draft.` : 'Your last draft falls below your entered reserve target.',
+        proposal: result.proposal, draftOpeningCents: inputs.openingCents, draftStartDate: inputs.startDate,
+        recommendation: result.proposal ? `A permitted timing change may improve the draft low point. Review the comparison. Dates, fees, eligibility and income are not verified.` : improved ? 'Review the updated forecast and confirm the underlying inputs.' : 'Review the forecast and compare an expense timing change if you can safely move it. Payment dates, fees and eligibility are unverified.' };
       const created = vault.addInsight(user, account, insight);
-      res.json({ created, status: 'risk_found', message: 'Draft insight is ready for review. No bank action was taken.' });
-    } catch (_) { res.status(500).json({ error: 'Could not check the draft forecast.' }); }
+      if (!previous || previous.forecastDigest !== digest) vault.setAssistantObservation(user, account, observation);
+      return { created, kind, status: improved ? 'draft_improved' : 'risk_found', message: 'Draft insight is ready for review. No bank action was taken.' };
+    } catch (_) { return { httpStatus: 500, error: 'Could not check the draft forecast.' }; }
+  }
+  app.locals.runAssistantChecks = () => checkAssistantSessions({
+    store: sessionStore, requireGoogle: Boolean(googleClient),
+    isEnabled: (user, account) => vault.getAssistant(user, account).enabled,
+    fetchAccounts: async auth => {
+      const url = `${ENVIRONMENT}/a/consumer/api/v0/users/${encodeURIComponent(auth.userId)}/accounts`;
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${auth.accessToken}`, Accept: 'application/json' }, signal: AbortSignal.timeout(15000), redirect: 'error' });
+      if (!response.ok) throw new Error('Account access unavailable');
+      const data = await response.json(); if (!Array.isArray(data.accounts)) throw new Error('Invalid account response');
+      return data.accounts.map(item => item.id).filter(id => typeof id === 'string');
+    },
+    scan: scanAssistantDraft,
+    notify: options.notifyAssistant || ((result, user, account) => {
+      if (process.platform !== 'darwin') return;
+      const title = result.kind === 'improved' ? 'Your FlowShift draft has changed.' : 'A FlowShift draft insight needs review.';
+      const sound = vault.getAssistant(user, account).chimeEnabled ? ' sound name "Glass"' : '';
+      const child = spawn('/usr/bin/osascript', ['-e', `display notification "${title}" with title "FlowShift"${sound}`], { detached: true, stdio: 'ignore' });
+      child.on('error', () => {}); child.unref();
+    })
+  });
+  app.post('/api/accounts/:accountId/assistant/scan', authorizeAccount, (req, res) => {
+    const result = scanAssistantDraft(req.session.auth.userId, req.params.accountId);
+    res.status(result.httpStatus || 200).json(result);
   });
   app.post('/api/accounts/:accountId/assistant/insights/:insightId/respond', authorizeAccount, (req, res) => {
     if (!['approved_review', 'denied'].includes(req.body?.decision)) return res.status(400).json({ error: 'Choose approve review or deny.' });
     const user = req.session.auth.userId, account = req.params.accountId, insight = vault.listInsights(user, account).find(item => item.id === req.params.insightId);
     if (!insight) return res.sendStatus(404);
     const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
-    if (insight.sourceVersion !== vault.sourceVersion(user, account) || insight.forecastDigest !== last?.detail?.digest) return res.status(409).json({ error: 'This insight is out of date. Calculate a new forecast.' });
+    const age = Date.now() - Date.parse(last?.at || '');
+    if (insight.sourceVersion !== vault.sourceVersion(user, account) || insight.forecastDigest !== last?.detail?.digest || !Number.isFinite(age) || age < -60000 || age > 86400000) return res.status(409).json({ error: 'This insight is out of date. Calculate a new forecast.' });
     try { const updated = vault.respondInsight(user, account, insight.id, req.body.decision); if (!updated) return res.status(409).json({ error: 'This insight was already reviewed.' }); res.json({ insight: updated, note: 'Review decision recorded; no bank action was authorized.' }); }
     catch (_) { res.status(500).json({ error: 'Could not record the decision.' }); }
   });
@@ -286,16 +321,22 @@ function createApp(client, vault, options = {}) {
     res.json({ obligations: vault.list(req.session.auth.userId, req.params.accountId) });
   });
   function parseObligation(body) {
-    const { name, date, amount, cadence = 'once', category = 'other', managedExternally = false } = body || {};
+    const { name, date, amount, cadence = 'once', category = 'other', managedExternally = false, latestMoveDate = '' } = body || {};
     if (!['payroll', 'supplier', 'rent', 'insurance', 'other'].includes(category) || typeof managedExternally !== 'boolean') throw new Error('Choose a valid expense category.');
     if (!CADENCES.includes(cadence)) throw new Error('Choose a supported repeat schedule.');
     if (typeof name !== 'string' || !name.trim() || name.trim().length > 120 || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Enter a name and valid date.');
     const parsedDate = new Date(`${date}T00:00:00Z`);
     if (Number.isNaN(parsedDate.valueOf()) || parsedDate.toISOString().slice(0, 10) !== date) throw new Error('Enter a valid date.');
+    if (latestMoveDate !== '' && latestMoveDate !== null && typeof latestMoveDate !== 'string') throw new Error('Enter a valid latest flexible date.');
+    if (latestMoveDate) {
+      if (typeof latestMoveDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(latestMoveDate)) throw new Error('Enter a valid latest flexible date.');
+      const latest = new Date(`${latestMoveDate}T00:00:00Z`);
+      if (!Number.isFinite(latest.valueOf()) || latest.toISOString().slice(0, 10) !== latestMoveDate || latestMoveDate < date || cadence !== 'once' || category === 'payroll' || managedExternally) throw new Error('A flexible date must be on or after a one-time expense you control; payroll and automatic debits cannot be moved.');
+    }
     let amountCents;
     try { amountCents = parseCents(amount); } catch (_) { throw new Error('Enter an amount with at most two decimal places.'); }
     if (amountCents <= 0) throw new Error('Enter an amount greater than zero.');
-    return { name: name.trim(), date, amountCents, cadence, category, managedExternally, protected: category === 'payroll' || managedExternally };
+    return { name: name.trim(), date, amountCents, cadence, category, managedExternally, latestMoveDate: latestMoveDate || null, protected: category === 'payroll' || managedExternally };
   }
   app.post('/api/accounts/:accountId/obligations', authorizeAccount, (req, res) => {
     let values;
@@ -561,7 +602,11 @@ async function start() {
     const googleIssuer = await Issuer.discover('https://accounts.google.com/.well-known/openid-configuration');
     googleClient = new googleIssuer.Client({ client_id: process.env.GOOGLE_CLIENT_ID, client_secret: process.env.GOOGLE_CLIENT_SECRET, redirect_uris: [GOOGLE_REDIRECT], response_types: ['code'], token_endpoint_auth_method: 'client_secret_post' });
   }
-  createApp(client, vault, { googleClient }).listen(8080, '127.0.0.1', () => console.log(`FlowShift local development: ${ORIGIN}`));
+  const app = createApp(client, vault, { googleClient });
+  let workerRunning = false;
+  const worker = setInterval(async () => { if (workerRunning) return; workerRunning = true; try { await app.locals.runAssistantChecks(); } catch (_) { /* Retry later without logging user information. */ } finally { workerRunning = false; } }, 5 * 60 * 1000);
+  worker.unref();
+  app.listen(8080, '127.0.0.1', () => console.log(`FlowShift local development: ${ORIGIN}`));
 }
 if (require.main === module) start().catch(err => { console.error(`Cannot start: ${err.message}`); process.exitCode = 1; });
 module.exports = { createApp, configError, bannoSignInError, start };

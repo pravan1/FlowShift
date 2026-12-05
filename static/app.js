@@ -11,7 +11,7 @@ setTheme(savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : (window.
 document.querySelectorAll('.theme-toggle').forEach(button => button.addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')));
 function showWorkspace() { $('#sign-in-screen').hidden = true; $('.app').hidden = false; }
 function showGoogleUnavailable() { const button = $('#google-login'); button.hidden = false; button.removeAttribute('href'); button.setAttribute('aria-disabled', 'true'); }
-let csrfToken, selectedAccount, editingExpenseId = null, rulesVersion = 0, selectionVersion = 0, transactionVersion = 0, activeFilter = 'all', draftAlerts = [], lastFreshness, safetyReady = false, expiryTimer, reviewedScenario = null, assistantEnabled = false, assistantScanning = false;
+let csrfToken, selectedAccount, editingExpenseId = null, rulesVersion = 0, selectionVersion = 0, transactionVersion = 0, activeFilter = 'all', draftAlerts = [], lastFreshness, safetyReady = false, expiryTimer, reviewedScenario = null, assistantEnabled = false, assistantScanning = false, chimeEnabled = true, audioContext;
 let connectionMode = 'connect';
 const ACCOUNT_CONTROLS = '#assistant-form input, #assistant-form button, #assistant-check, #notification-enable, #income-form input, #income-form select, #income-form button, #obligation-form input, #obligation-form select, #obligation-form button, #forecast-form input, #forecast-form button, #scenario-form input, #scenario-form select, #scenario-form button, #simulation-form input, #simulation-form button, #rules-form input, #rules-form button, #suggestions-button, #audit-refresh, #receipt-export, #refresh-transactions, #refresh-accounts, #quality-check';
 for (const view of ['bills', 'forecast', 'scenarios', 'rules', 'activity']) {
@@ -64,7 +64,7 @@ function inputCents(text) {
   const [whole, fraction = ''] = text.split('.'); const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
   if (cents > 1000000000000n) throw new Error('Amount is too large.'); return Number(cents);
 }
-function dollars(cents) { return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`; }
+function dollars(cents) { const magnitude = Math.abs(cents); return `${cents < 0 ? '-' : ''}${Math.floor(magnitude / 100)}.${String(magnitude % 100).padStart(2, '0')}`; }
 function renderFeed() {
   const list = $('#activity-feed'); list.replaceChildren();
   const shown = activeFilter === 'all' || activeFilter === 'alerts' ? draftAlerts : [];
@@ -161,17 +161,20 @@ async function loadAssistant(version = selectionVersion) {
     const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant`); if (version !== selectionVersion) return;
     if (!response.ok) { $('#assistant-status').textContent = 'Assistant unavailable. Restart FlowShift to load the latest version.'; return; }
     const data = await response.json(); if (version !== selectionVersion) return;
-    assistantEnabled = data.settings.enabled; $('#assistant-enabled').checked = assistantEnabled;
-    $('#assistant-settings-status').textContent = assistantEnabled ? 'Automatic checks are on for this account while this page is open.' : 'Automatic checks are off.';
+    assistantEnabled = data.settings.enabled; chimeEnabled = data.settings.chimeEnabled !== false; $('#assistant-enabled').checked = assistantEnabled; $('#assistant-chime').checked = chimeEnabled;
+    $('#assistant-settings-status').textContent = assistantEnabled ? 'Automatic draft checks are on while FlowShift is running and your sessions are valid.' : 'Automatic checks are off.';
     const list = $('#assistant-list'); list.replaceChildren(); const pending = data.insights.filter(item => item.status === 'pending');
     $('#assistant-status').textContent = pending.length ? `${pending.length} draft insight(s) to review.` : assistantEnabled ? 'No insights awaiting review. Checks use your latest draft.' : 'Turn on assistant checks in Rules & autopilot.';
     for (const insight of pending.slice().reverse()) {
       const row = document.createElement('li'), content = document.createElement('div'), title = document.createElement('strong'), detail = document.createElement('p'), controls = document.createElement('span');
-      title.textContent = insight.title; detail.textContent = `${insight.detail} ${insight.stale ? 'This insight is out of date; calculate a new draft.' : insight.recommendation}`;
+      row.classList.add(insight.kind === 'improved' ? 'insight-good' : 'insight-attention');
+      title.textContent = `${insight.kind === 'improved' ? '✓ IMPROVED · ' : '● ATTENTION · '}${insight.title}`;
+      const proposalText = insight.proposal ? ` Draft option: move ${insight.proposal.name} from ${insight.proposal.originalDate} to ${insight.proposal.newDate}; the draft low point changes from ${money(insight.proposal.baselineMinimumCents)} to ${money(insight.proposal.minimumCents)}.` : '';
+      detail.textContent = `${insight.detail} ${insight.stale ? 'This insight is out of date; calculate a new draft.' : insight.recommendation + proposalText}`;
       content.append(title, detail); controls.className = 'row-actions';
       for (const [decision, text] of [['approved_review', 'Approve review'], ['denied', 'Deny']]) {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'link-button'; button.textContent = text; button.disabled = insight.stale;
-        button.onclick = async () => { button.disabled = true; try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant/insights/${encodeURIComponent(insight.id)}/respond`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ decision }) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-status').textContent = result.error || 'Could not record your decision.'; button.disabled = false; return; } await loadAssistant(version); if (decision === 'approved_review') showView('scenarios'); } catch (_) { if (version === selectionVersion) { $('#assistant-status').textContent = 'Could not record your decision.'; button.disabled = false; } } };
+        button.onclick = async () => { button.disabled = true; try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant/insights/${encodeURIComponent(insight.id)}/respond`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ decision }) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-status').textContent = result.error || 'Could not record your decision.'; button.disabled = false; return; } await loadAssistant(version); if (decision === 'approved_review') { if (insight.proposal) { showView('scenarios'); $('#scenario-balance').value = dollars(insight.draftOpeningCents); $('#scenario-start').value = insight.draftStartDate; $('#scenario-expense').value = insight.proposal.obligationId; $('#scenario-date').value = insight.proposal.newDate; $('#scenario-latest').value = insight.proposal.latestMoveDate; $('#scenario-form').requestSubmit(); } else showView('forecast'); } } catch (_) { if (version === selectionVersion) { $('#assistant-status').textContent = 'Could not record your decision.'; button.disabled = false; } } };
         controls.append(button);
       }
       row.append(content, controls); list.append(row);
@@ -185,18 +188,25 @@ async function scanAssistant() {
     const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant/scan`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: '{}' });
     const data = await response.json(); if (version !== selectionVersion) return;
     if (!response.ok) { $('#assistant-status').textContent = data.error || 'Could not run assistant checks.'; return; }
-    if (data.created && typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('FlowShift', { body: 'A draft insight is ready for your review.' });
+    if (data.created) { if (chimeEnabled) playChime(data.kind === 'improved'); try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('FlowShift', { body: data.kind === 'improved' ? 'Your draft outlook changed. Review the update.' : 'A draft cash-flow insight needs your review.' }); } catch (_) { /* In-app insights still work when notifications are blocked. */ } }
     await loadAssistant(version); if (!data.created && data.status === 'forecast_needed') $('#assistant-status').textContent = data.message;
   } catch (_) { if (version === selectionVersion) $('#assistant-status').textContent = 'Could not run assistant checks.'; }
   finally { assistantScanning = false; }
 }
 $('#assistant-form').addEventListener('submit', async event => {
   event.preventDefault(); const account = selectedAccount, version = selectionVersion; if (!account) return;
-  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ enabled: $('#assistant-enabled').checked }) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-settings-status').textContent = data.error || 'Could not save settings.'; return; } assistantEnabled = data.settings.enabled; await loadAssistant(version); if (assistantEnabled) scanAssistant(); }
+  if ($('#assistant-enabled').checked && $('#assistant-chime').checked) unlockChime();
+  if ($('#assistant-enabled').checked && typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+  try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ enabled: $('#assistant-enabled').checked, chimeEnabled: $('#assistant-chime').checked }) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-settings-status').textContent = data.error || 'Could not save settings.'; return; } assistantEnabled = data.settings.enabled; chimeEnabled = data.settings.chimeEnabled; await loadAssistant(version); if (assistantEnabled) scanAssistant(); }
   catch (_) { if (version === selectionVersion) $('#assistant-settings-status').textContent = 'Could not save settings.'; }
 });
 $('#assistant-check').onclick = () => { if (assistantEnabled) scanAssistant(); else $('#assistant-status').textContent = 'Turn on assistant checks in Rules & autopilot first.'; };
 $('#notification-enable').onclick = async () => { if (typeof Notification === 'undefined') { $('#assistant-status').textContent = 'Browser notifications are not supported here.'; return; } try { const permission = await Notification.requestPermission(); $('#assistant-status').textContent = permission === 'granted' ? 'Browser alerts enabled while FlowShift is open.' : 'Browser alerts were not enabled; in-app insights remain available.'; } catch (_) { $('#assistant-status').textContent = 'Browser alerts could not be enabled.'; } };
+function unlockChime() { try { const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return Promise.resolve(); audioContext ||= new Audio(); return audioContext.state !== 'running' ? audioContext.resume().catch(() => {}) : Promise.resolve(); } catch (_) { return Promise.resolve(); } }
+function playChime(good = false) { try { if (!audioContext || audioContext.state !== 'running') return; const now = audioContext.currentTime; for (const [offset, frequency] of [[0, good ? 660 : 520], [0.17, good ? 880 : 660]]) { const oscillator = audioContext.createOscillator(), gain = audioContext.createGain(); oscillator.type = 'sine'; oscillator.frequency.value = frequency; gain.gain.setValueAtTime(0.0001, now + offset); gain.gain.exponentialRampToValueAtTime(0.08, now + offset + 0.02); gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.22); oscillator.connect(gain).connect(audioContext.destination); oscillator.start(now + offset); oscillator.stop(now + offset + 0.23); } } catch (_) { /* A blocked chime must not block insights. */ } }
+document.addEventListener('pointerdown', () => { if (assistantEnabled && chimeEnabled && (!audioContext || audioContext.state !== 'running')) unlockChime(); });
+$('#assistant-chime-test').onclick = async () => { await unlockChime(); if (audioContext?.state === 'running') playChime(true); else $('#assistant-settings-status').textContent = 'The browser blocked audio. Check your browser sound settings.'; };
+for (const control of ['#assistant-enabled', '#assistant-chime']) $(control).addEventListener('change', () => $('#assistant-form').requestSubmit());
 setInterval(() => { if (assistantEnabled) scanAssistant(); }, 5 * 60 * 1000);
 async function loadSafety(version = selectionVersion) {
   if (!selectedAccount) return; const account = selectedAccount;
@@ -258,11 +268,11 @@ async function loadObligations(version = selectionVersion) {
     $('#scenario-result').hidden = true; $('#scenario-status').textContent = '';
     for (const expense of result.obligations) {
       const item = document.createElement('li'), label = document.createElement('span'), remove = document.createElement('button');
-      label.textContent = `${expense.name} · ${expense.category || 'other'} · ${expense.date} · ${expense.cadence || 'once'} · ${money(expense.amountCents)}${expense.category === 'payroll' ? ' · payroll protected' : expense.managedExternally ? ' · managed externally' : ''}`;
+      label.textContent = `${expense.name} · ${expense.category || 'other'} · ${expense.date} · ${expense.cadence || 'once'} · ${money(expense.amountCents)}${expense.category === 'payroll' ? ' · payroll protected' : expense.managedExternally ? ' · managed externally' : expense.latestMoveDate ? ` · flexible through ${expense.latestMoveDate}` : ''}`;
       remove.className = 'link-button'; remove.textContent = 'Remove'; remove.setAttribute('aria-label', `Remove ${expense.name}`);
       remove.onclick = async () => { try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/obligations/${encodeURIComponent(expense.id)}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } }); if (version !== selectionVersion) return; if (response.ok) { invalidateForecast(); await loadObligations(version); } else message.textContent = 'Could not remove the expense.'; } catch (_) { message.textContent = 'Could not remove the expense.'; } };
       const edit = document.createElement('button'); edit.className = 'link-button'; edit.type = 'button'; edit.textContent = 'Edit'; edit.setAttribute('aria-label', `Edit ${expense.name}`);
-      edit.onclick = () => { editingExpenseId = expense.id; $('#obligation-name').value = expense.name; $('#obligation-date').value = expense.date; $('#obligation-amount').value = dollars(expense.amountCents); $('#obligation-category').value = expense.category || 'other'; $('#managed-externally').checked = !!expense.managedExternally; $('#obligation-cadence').value = expense.cadence || 'once'; $('#obligation-submit').textContent = 'Save changes'; $('#obligation-cancel').hidden = false; $('#obligation-name').focus(); };
+      edit.onclick = () => { editingExpenseId = expense.id; $('#obligation-name').value = expense.name; $('#obligation-date').value = expense.date; $('#obligation-amount').value = dollars(expense.amountCents); $('#obligation-category').value = expense.category || 'other'; $('#managed-externally').checked = !!expense.managedExternally; $('#obligation-cadence').value = expense.cadence || 'once'; $('#obligation-latest').value = expense.latestMoveDate || ''; $('#obligation-submit').textContent = 'Save changes'; $('#obligation-cancel').hidden = false; $('#obligation-name').focus(); };
       const controls = document.createElement('span'); controls.className = 'row-actions'; controls.append(edit, remove); item.append(label, controls); list.append(item);
     }
   } catch (_) { if (version === selectionVersion) message.textContent = 'Could not load expenses.'; }
@@ -271,7 +281,7 @@ function resetExpenseForm() { editingExpenseId = null; $('#obligation-form').res
 $('#obligation-cancel').onclick = resetExpenseForm;
 $('#obligation-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!selectedAccount) return; const account = selectedAccount, version = selectionVersion;
-  const body = { name: $('#obligation-name').value, date: $('#obligation-date').value, amount: $('#obligation-amount').value, cadence: $('#obligation-cadence').value, category: $('#obligation-category').value, managedExternally: $('#managed-externally').checked };
+  const body = { name: $('#obligation-name').value, date: $('#obligation-date').value, amount: $('#obligation-amount').value, cadence: $('#obligation-cadence').value, category: $('#obligation-category').value, managedExternally: $('#managed-externally').checked, latestMoveDate: $('#obligation-latest').value };
   const url = `/api/accounts/${encodeURIComponent(account.id)}/obligations${editingExpenseId ? `/${encodeURIComponent(editingExpenseId)}` : ''}`;
   try { const response = await apiFetch(url, { method: editingExpenseId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify(body) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#obligation-status').textContent = result.error || 'Could not add expense.'; return; } resetExpenseForm(); invalidateForecast(); await loadObligations(version); } catch (_) { if (version === selectionVersion) $('#obligation-status').textContent = 'Could not add expense.'; }
 });

@@ -54,7 +54,7 @@ function probe() {
   return new Promise(resolve => {
     const request = http.get({ hostname: '127.0.0.1', port: 8080, path: '/api/version', headers: { Host: 'localhost:8080' }, timeout: 1000 }, response => {
       let body = ''; response.on('data', chunk => { body += chunk; if (body.length > 4096) request.destroy(); });
-      response.on('end', () => { try { const value = JSON.parse(body); resolve(value.application === 'FlowShift' && value.localVersion === 1 ? 'current' : 'occupied'); } catch (_) { resolve('occupied'); } });
+      response.on('end', () => { try { const value = JSON.parse(body); resolve(value.application === 'FlowShift' && value.localVersion === 2 ? 'current' : 'occupied'); } catch (_) { resolve('occupied'); } });
     });
     request.on('timeout', () => request.destroy());
     request.on('error', error => resolve(error.code === 'ECONNREFUSED' ? 'free' : 'occupied'));
@@ -67,7 +67,8 @@ function stopOlderLocalFlowShift() {
     const pid = Number(ids[0]);
     const command = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
     const cwd = execFileSync('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').find(line => line.startsWith('n'))?.slice(1);
-    if (!/^(?:\S*\/)?node\s+(?:server\.js|scripts\/dev\.js)$/.test(command) || cwd !== root) return false;
+    const exactLauncher = command === `${process.execPath} ${path.join(root, 'scripts', 'dev.js')}`;
+    if ((!exactLauncher && !/^(?:\S*\/)?node\s+(?:server\.js|scripts\/dev\.js)$/.test(command)) || cwd !== root) return false;
     const answer = dialog('button returned of (display dialog "An older FlowShift server is running. Close it and start the updated version? Your current sign-in will end." buttons {"Cancel", "Restart FlowShift"} default button "Restart FlowShift" with title "FlowShift")');
     if (answer !== 'Restart FlowShift') return false;
     process.kill(pid, 'SIGTERM');

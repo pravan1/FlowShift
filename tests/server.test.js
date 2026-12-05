@@ -123,7 +123,9 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   };
   const client = { authorizationUrl: () => 'https://example.test', callbackParams: () => ({}), callback: async () => ({ claims: () => ({ sub: 'u' }), access_token: 'token', expires_at: Math.floor(Date.now() / 1000) + 300 }) };
   let approvedSafety = false;
-  const server = createApp(client, vault, { safetyGate: () => approvedSafety ? { status: 'available', safeToSpendCents: 0 } : { status: 'unavailable', reasons: ['Inputs unverified'] }, planSafetyGate: () => ({ status: 'available' }) }).listen(0, '127.0.0.1');
+  const notifications = [];
+  const app = createApp(client, vault, { safetyGate: () => approvedSafety ? { status: 'available', safeToSpendCents: 0 } : { status: 'unavailable', reasons: ['Inputs unverified'] }, planSafetyGate: () => ({ status: 'available' }), notifyAssistant: result => notifications.push(result.kind) });
+  const server = app.listen(0, '127.0.0.1');
   t.after(() => { global.fetch = previousFetch; server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   await new Promise(resolve => server.once('listening', resolve));
   const call = (url, cookie, options = {}) => new Promise((resolve, reject) => {
@@ -142,7 +144,8 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   assert.equal((await call('/api/accounts/a/rules', cookie, { method: 'PUT', headers, body: ruleBody })).status, 409);
   assert.equal((await call('/api/accounts/not-owned/audit', cookie)).status, 404);
 
-  const bill = await post('/api/accounts/a/obligations', { name: 'Test bill', date: '2026-12-08', amount: '10.25', cadence: 'once' }); assert.equal(bill.status, 201);
+  const bill = await post('/api/accounts/a/obligations', { name: 'Test bill', date: '2026-12-08', amount: '10.25', cadence: 'once', latestMoveDate: '2026-12-10' }); assert.equal(bill.status, 201);
+  assert.equal((await post('/api/accounts/a/obligations', { name: 'Payroll', date: '2026-12-08', amount: '20.00', category: 'payroll', latestMoveDate: '2026-12-10' })).status, 400);
   const payroll = await post('/api/accounts/a/obligations', { name: 'Payroll', date: '2026-12-08', amount: '20.00', cadence: 'once', category: 'payroll' }); assert.equal(payroll.status, 201);
   const scenario = { openingBalance: '100.00', startDate: '2026-12-08', obligationId: JSON.parse(bill.body).obligation.id, newDate: '2026-12-10' };
   const comparison = await post('/api/accounts/a/scenario-preview', scenario); assert.equal(comparison.status, 200);
@@ -159,13 +162,21 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   assert.equal(suggestion.status, 200); assert.equal(JSON.parse(suggestion.body).suggestedDate, '2026-12-09');
   assert.equal((await post('/api/accounts/a/timing-suggestion', { openingBalance: '100.00', startDate: '2026-12-08', obligationId: JSON.parse(payroll.body).obligation.id, latestDate: '2026-12-10' })).status, 400);
   assert.equal((await post('/api/accounts/a/assistant/scan', {})).status, 409);
-  assert.equal((await call('/api/accounts/a/assistant', cookie, { method: 'PUT', headers, body: JSON.stringify({ enabled: true }) })).status, 200);
-  assert.equal(JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body).created, true);
+  assert.equal((await call('/api/accounts/a/assistant', cookie, { method: 'PUT', headers, body: JSON.stringify({ enabled: true, chimeEnabled: false }) })).status, 200);
+  assert.equal(JSON.parse((await call('/api/accounts/a/assistant', cookie)).body).settings.chimeEnabled, false);
+  await app.locals.runAssistantChecks();
+  assert.deepEqual(notifications, ['payroll']);
   assert.equal(JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body).created, false);
   const insight = JSON.parse((await call('/api/accounts/a/assistant', cookie)).body).insights[0];
   assert.equal(insight.kind, 'payroll'); assert.equal(insight.stale, false);
+  assert.equal(insight.proposal.obligationId, JSON.parse(bill.body).obligation.id);
+  assert.equal(insight.proposal.newDate, '2026-12-09');
   assert.equal((await post(`/api/accounts/a/assistant/insights/${insight.id}/respond`, { decision: 'approved_review' })).status, 200);
   assert.equal((await post(`/api/accounts/a/assistant/insights/${insight.id}/respond`, { decision: 'denied' })).status, 409);
+  await post('/api/accounts/a/forecast-preview', { openingBalance: '1000.00', startDate: '2026-12-08' });
+  const improved = JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body);
+  assert.equal(improved.status, 'draft_improved'); assert.equal(improved.created, true);
+  assert.equal(JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body).created, false);
   assert.equal(JSON.parse((await call('/api/accounts/a/income', cookie)).body).income.length, 1);
   assert.equal((await call(`/api/accounts/a/income/${JSON.parse(income.body).income.id}`, cookie, { method: 'DELETE', headers })).status, 204);
   assert.equal(JSON.parse((await call('/api/accounts/a/assistant', cookie)).body).insights[0].stale, true);
