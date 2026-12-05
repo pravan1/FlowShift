@@ -4,6 +4,8 @@ This is an early local development integration, not a production application. It
 
 ## Setup
 
+The macOS `FlowShift.app` launcher can collect the credentials and vault passphrase through local dialogs, store them in an ignored `.env` file with owner-only permissions, start the server, and open the browser. Create the launcher once with `npm run create-launcher` after installing dependencies. The launcher is specific to the current checkout. After setup, `npm run dev` reads the same file and does not prompt. Because the passphrase is stored beside the vault, access to both files is sufficient to unlock the data. Protect this Mac and do not use production credentials. For a setup that does not persist credentials, use the interactive script below.
+
 1. In the Jack Henry developer dashboard, generate and enroll a Garden test user, and generate/configure an external application. See [Jack Henry's getting-started guide](https://jackhenry.dev/open-api-docs/accessing-the-digital-toolkit/).
 2. Register `http://localhost:8080/auth/callback` as an allowed redirect URI. Grant the read-only accounts and transaction-detail scopes requested by the application. Availability and configuration depend on your sandbox setup.
 3. Install Node.js 20 or newer and Python 3.9 or newer, then run `npm install`. The startup script installs the pinned OR-Tools dependency in a local virtual environment when needed.

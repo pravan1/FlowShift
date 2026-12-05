@@ -3,7 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "description": "Local Banno integration foundation for FlowShift",
-  "scripts": {"start": "node server.js", "preview": "node scripts/preview.js", "test": "node --test"},
-  "dependencies": {"express": "^5.2.1", "express-session": "^1.18.2", "openid-client": "^5.7.1"},
-  "engines": {"node": ">=20"}
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node scripts/dev.js",
+    "create-launcher": "node scripts/create-launcher.js",
+    "preview": "node scripts/preview.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.2.1",
+    "express-session": "^1.18.2",
+    "openid-client": "^5.7.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
 }

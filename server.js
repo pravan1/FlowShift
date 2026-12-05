@@ -66,6 +66,7 @@ function createApp(client, vault, options = {}) {
   app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false,
     cookie: { httpOnly: true, sameSite: 'lax', secure: false, maxAge: 30 * 60 * 1000 } }));
   app.use(express.json({ limit: '128kb' }));
+  app.get('/api/version', (req, res) => res.json({ application: 'FlowShift', localVersion: 1 }));
   app.use(express.static(path.join(__dirname, 'static'), { index: 'index.html' }));
 
   const googleSignedIn = req => Boolean(req.session.google && req.session.google.expiresAt > Date.now());
@@ -563,4 +564,4 @@ async function start() {
   createApp(client, vault, { googleClient }).listen(8080, '127.0.0.1', () => console.log(`FlowShift local development: ${ORIGIN}`));
 }
 if (require.main === module) start().catch(err => { console.error(`Cannot start: ${err.message}`); process.exitCode = 1; });
-module.exports = { createApp, configError, bannoSignInError };
+module.exports = { createApp, configError, bannoSignInError, start };

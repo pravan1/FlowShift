@@ -4,6 +4,10 @@ FlowShift is a small-business cash-flow web app being developed against Jack Hen
 
 ## Start locally
 
+On this Mac, double-click **FlowShift.app** in the project folder. The first time, it asks for the Banno and Google application credentials and your existing local data passphrase, then saves them in a private `.env` file on this Mac. After setup, the app starts the local server and opens the website. If an older FlowShift server is running, the launcher offers to stop it. The generated app is specific to this checkout; recreate it with `npm run create-launcher` if you move or clone the project.
+
+Alternatively, after creating a local `.env` from `.env.example` (or using the app's first-run setup), use `npm run dev` and open `http://localhost:8080`. The `.env` file is ignored by Git and must remain private. It includes the vault passphrase for convenience, so anyone who can read the file and vault can unlock the local data. Never use this development setup for production credentials.
+
 For a visual preview without a bank connection, run `npm install` followed by `npm run preview` and open `http://localhost:8081`. The preview contains no account data. For the Banno-connected build, follow the instructions below.
 
 Follow [the Banno setup guide](docs/LOCAL_BANNO_SETUP.md). In brief, create and enroll a Garden test user, configure the external application and callback, install Node.js and Python, and run:
