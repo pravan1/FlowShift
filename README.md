@@ -20,9 +20,10 @@ Enter the Banno sandbox credentials and a local data passphrase in the terminal 
 - Banno OAuth/OIDC sign-in and read-only account/transaction browsing; no bank passwords are collected by FlowShift.
 - Recurring expense entry, editing and removal; encrypted local storage; versioned reserve/approval rules and audit records.
 - Historical recurrence suggestions require owner review. A new account with too little history will not produce reliable suggestions.
-- Draft cash paths, payroll checkpoints and what-if comparisons use a manually supplied opening balance and entered expenses. These are incomplete previews, **not Safe to Spend recommendations**.
+- Draft cash paths, payroll checkpoints and what-if comparisons use a manually supplied opening balance and entered expenses and expected income. These are incomplete previews, **not Safe to Spend recommendations**; income amounts and arrival dates are user estimates.
 - A CP-SAT draft optimizer, historical uncertainty and backtest components exist, but are not yet connected to a fully validated bank-data decision pipeline.
-- Hypothetical expense plans use versioned inputs and never call payment networks. Simulation approval is currently blocked until bank and forecast inputs can be verified. The savings view does not invent benefits.
+- A user can compare a timing change and approve a separate, clearly labeled what-if simulation without sending a payment. This is a demonstration of a hypothetical result, not approval to move money. Verified-plan approval stays blocked until bank, forecast, and plan inputs can be verified. The savings view does not invent benefits.
+- An opt-in assistant checks the most recent draft for payroll and reserve risks every five minutes while the connected page is open. Users can approve further review or deny an insight, and optionally enable browser notifications. The assistant does not act on a bank account or monitor while the page is closed.
 - Banno sandbox access has been confirmed for account and transaction reads. Further verification is needed for refresh, pagination, field semantics, failure handling, and the complete integrated experience.
 
 The product is unfinished: a validated conservative forecast, verified payment/rail eligibility, optimized approval-ready plans, calibrated backtests, and production security/operations are still needed. Garden is a test institution; its data is not a real business account. Production use requires institution authorization and separate review.
@@ -42,5 +43,6 @@ Automated tests use isolated fixtures to verify calculations and authorization b
 - [Engineering milestones](docs/ENGINEERING_PLAN.md)
 - [Screen reference guide](docs/SCREEN_GUIDE.md)
 - [Jack Henry integration guide](docs/JACK_HENRY.md)
+- [Sandbox demonstration walkthrough](docs/DEMO_WALKTHROUGH.md)
 
 The mockups are visual references, not validated calculations or evidence of bank affiliation. Use neutral institution branding. The project does not include a license grant. Never commit credentials, tokens, personal financial records, raw provider responses, or `.flowshift/` vault files.

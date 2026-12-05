@@ -148,6 +148,27 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   const comparison = await post('/api/accounts/a/scenario-preview', scenario); assert.equal(comparison.status, 200);
   assert.equal(JSON.parse(comparison.body).baseline.days[0].closingCents, 6975);
   assert.equal(JSON.parse(comparison.body).scenario.days[0].closingCents, 8000);
+  const income = await post('/api/accounts/a/income', { name: 'Client payment', date: '2026-12-08', amount: '50.00', cadence: 'once' });
+  assert.equal(income.status, 201);
+  const incomeForecast = JSON.parse((await post('/api/accounts/a/forecast-preview', { openingBalance: '25.00', startDate: '2026-12-08' })).body);
+  assert.equal(incomeForecast.days[0].closingCents, 4475);
+  assert.equal(incomeForecast.payroll[0].shortfallCents, 525);
+  const incomeComparison = JSON.parse((await post('/api/accounts/a/scenario-preview', scenario)).body);
+  assert.equal(incomeComparison.baseline.days[0].closingCents, 11975);
+  const suggestion = await post('/api/accounts/a/timing-suggestion', { openingBalance: '100.00', startDate: '2026-12-08', obligationId: scenario.obligationId, latestDate: '2026-12-10' });
+  assert.equal(suggestion.status, 200); assert.equal(JSON.parse(suggestion.body).suggestedDate, '2026-12-09');
+  assert.equal((await post('/api/accounts/a/timing-suggestion', { openingBalance: '100.00', startDate: '2026-12-08', obligationId: JSON.parse(payroll.body).obligation.id, latestDate: '2026-12-10' })).status, 400);
+  assert.equal((await post('/api/accounts/a/assistant/scan', {})).status, 409);
+  assert.equal((await call('/api/accounts/a/assistant', cookie, { method: 'PUT', headers, body: JSON.stringify({ enabled: true }) })).status, 200);
+  assert.equal(JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body).created, true);
+  assert.equal(JSON.parse((await post('/api/accounts/a/assistant/scan', {})).body).created, false);
+  const insight = JSON.parse((await call('/api/accounts/a/assistant', cookie)).body).insights[0];
+  assert.equal(insight.kind, 'payroll'); assert.equal(insight.stale, false);
+  assert.equal((await post(`/api/accounts/a/assistant/insights/${insight.id}/respond`, { decision: 'approved_review' })).status, 200);
+  assert.equal((await post(`/api/accounts/a/assistant/insights/${insight.id}/respond`, { decision: 'denied' })).status, 409);
+  assert.equal(JSON.parse((await call('/api/accounts/a/income', cookie)).body).income.length, 1);
+  assert.equal((await call(`/api/accounts/a/income/${JSON.parse(income.body).income.id}`, cookie, { method: 'DELETE', headers })).status, 204);
+  assert.equal(JSON.parse((await call('/api/accounts/a/assistant', cookie)).body).insights[0].stale, true);
   assert.equal((await post('/api/accounts/a/scenario-preview', { ...scenario, obligationId: JSON.parse(payroll.body).obligation.id })).status, 400);
   assert.equal((await post('/api/accounts/a/obligations', { name: 'Auto debit', date: '2026-12-08', amount: '4.00', cadence: 'once', managedExternally: true })).status, 201);
   const created = await post('/api/accounts/a/simulations', { startDate: '2026-12-08' }); assert.equal(created.status, 201);
@@ -159,6 +180,19 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   const settled = await post(`/api/accounts/a/simulations/${record.id}/actions/${record.plan.actions[0].id}`, { outcome: 'settled' });
   assert.equal(JSON.parse(settled.body).plan.status, 'completed');
   assert.equal(vault.listAudit('u', 'a').at(-1).type, 'simulation.action');
+  const secondBill = JSON.parse((await post('/api/accounts/a/obligations', { name: 'Second bill', date: '2026-12-09', amount: '5.00' })).body).obligation;
+  const scenario2 = { ...scenario, obligationId: secondBill.id };
+  const reviewed = JSON.parse((await post('/api/accounts/a/scenario-preview', scenario2)).body);
+  assert.equal((await post('/api/accounts/a/scenario-preview', { ...scenario2, prepareSimulation: true, expectedSourceVersion: 'stale' })).status, 409);
+  const simulation = JSON.parse((await post('/api/accounts/a/scenario-preview', { ...scenario2, prepareSimulation: true, expectedSourceVersion: reviewed.sourceVersion })).body).simulation;
+  assert.equal(simulation.plan.kind, 'what-if-simulation-only');
+  approvedSafety = false;
+  assert.equal((await post(`/api/accounts/a/simulations/${simulation.id}/approve`, { planHash: simulation.planHash })).status, 409);
+  assert.equal((await post(`/api/accounts/a/simulations/${simulation.id}/demo-approve`, { planHash: simulation.planHash })).status, 400);
+  assert.equal((await post(`/api/accounts/a/simulations/${simulation.id}/demo-approve`, { planHash: simulation.planHash, confirmSimulation: true })).status, 200);
+  const demoOutcome = await post(`/api/accounts/a/simulations/${simulation.id}/demo-outcome`, { actionId: simulation.plan.actions[0].id, outcome: 'settled', confirmSimulation: true });
+  assert.equal(JSON.parse(demoOutcome.body).plan.status, 'completed');
+  assert.equal((await post(`/api/accounts/a/simulations/${record.id}/demo-approve`, { planHash: record.planHash, confirmSimulation: true })).status, 404);
   const refresh = await post('/api/accounts/a/refresh', {});
   assert.equal(refresh.status, 200); assert.equal(JSON.parse(refresh.body).state, 'ended');
   assert.match(JSON.parse(refresh.body).note, /does not guarantee success/);
@@ -166,5 +200,50 @@ test('HTTP simulation requires exact approval and persists local outcomes', asyn
   revoked = true;
   assert.equal((await call('/api/accounts/a/obligations', cookie)).status, 403);
   assert.equal((await post('/api/accounts/a/obligations', { name: 'Blocked', date: '2026-12-08', amount: '1.00' })).status, 403);
-  assert.equal(vault.list('u', 'a').length, 3);
+  assert.equal(vault.list('u', 'a').length, 4);
+});
+
+test('Google sign-in gates Banno and survives bank connect and disconnect', async t => {
+  process.env.SESSION_SECRET = 'x'.repeat(32);
+  let googleChecks;
+  const googleClient = {
+    authorizationUrl: args => { assert.equal(args.scope, 'openid email profile'); assert.equal(args.code_challenge_method, 'S256'); return 'https://accounts.google.com/authorize'; },
+    callbackParams: () => ({}),
+    callback: async (redirect, params, checks) => { googleChecks = checks; return { claims: () => ({ sub: 'google-user', name: 'Test user', exp: Math.floor(Date.now() / 1000) + 300 }) }; }
+  };
+  const bannoClient = { authorizationUrl: () => 'https://example.test/auth', callbackParams: () => ({}), callback: async () => ({ claims: () => ({ sub: 'bank-user' }), access_token: 'token', expires_at: Math.floor(Date.now() / 1000) + 300 }) };
+  const server = createApp(bannoClient, null, { googleClient }).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(resolve => server.once('listening', resolve));
+  const call = (path, cookie, method = 'GET', headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: server.address().port, path, method, headers: { host: 'localhost:8080', ...(cookie ? { cookie } : {}), ...headers } }, res => {
+      let body = ''; res.on('data', chunk => { body += chunk; }); res.on('end', () => resolve({ status: res.statusCode, cookie: res.headers['set-cookie']?.[0].split(';')[0], body }));
+    }); req.on('error', reject); req.end();
+  });
+  assert.equal((await call('/auth/login')).status, 401);
+  assert.equal((await call('/api/accounts')).status, 401);
+  assert.equal((await call('/auth/google/callback')).status, 400);
+  const start = await call('/auth/google');
+  assert.equal(start.status, 302);
+  const google = await call('/auth/google/callback?code=example', start.cookie);
+  assert.equal(google.status, 302);
+  assert.ok(googleChecks.state && googleChecks.nonce && googleChecks.code_verifier);
+  const bankStart = await call('/auth/login', google.cookie);
+  const bank = await call('/auth/callback?code=example', bankStart.cookie || google.cookie);
+  let session = JSON.parse((await call('/api/session', bank.cookie)).body);
+  assert.equal(session.signedIn, true); assert.equal(session.connected, true);
+  assert.equal((await call('/auth/signout', bank.cookie, 'POST')).status, 403);
+  assert.equal((await call('/auth/logout', bank.cookie, 'POST', { origin: 'http://localhost:8080', 'x-csrf-token': session.csrf })).status, 204);
+  session = JSON.parse((await call('/api/session', bank.cookie)).body);
+  assert.equal(session.signedIn, true); assert.equal(session.connected, false);
+  assert.equal((await call('/auth/signout', bank.cookie, 'POST', { origin: 'http://localhost:8080', 'x-csrf-token': session.appCsrf })).status, 204);
+  assert.equal((await call('/auth/login', bank.cookie)).status, 401);
+});
+
+test('Banno sign-in errors provide safe guidance without exposing provider details', () => {
+  const { bannoSignInError } = require('../server');
+  assert.match(bannoSignInError({ error: 'invalid_client' }), /application credentials/);
+  assert.match(bannoSignInError({ error: 'invalid_grant' }), /expired/);
+  assert.match(bannoSignInError({ error: 'access_denied' }), /consent was denied/);
+  assert.doesNotMatch(bannoSignInError({ error: 'other', message: 'sensitive-provider-details' }), /sensitive-provider-details/);
 });

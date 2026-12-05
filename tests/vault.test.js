@@ -58,3 +58,18 @@ test('simulation plans bind exact input versions, reserve obligations, and persi
   assert.throws(() => vault.updateSimulation(user, account, cancellable.id, 'cancel-me', 'settled', 105), /stale/);
   assert.equal(vault.updateSimulation(user, account, cancellable.id, 'cancel-me', 'cancelled').approval.actions[0].status, 'cancelled');
 });
+
+test('expected income is encrypted, scoped, and changes the source version', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flowshift-income-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'vault.json'), passphrase = 'correct horse battery staple';
+  const vault = createVault(file, passphrase), before = vault.sourceVersion('user', 'account');
+  vault.addIncome('user', 'account', { id: 'income', name: 'Private income', date: '2026-12-08', amountCents: 5000, cadence: 'once' });
+  assert.notEqual(vault.sourceVersion('user', 'account'), before);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('Private income'), false);
+  assert.deepEqual(vault.listIncome('other', 'account'), []);
+  assert.deepEqual(vault.listIncome('user', 'other'), []);
+  assert.equal(createVault(file, passphrase).listIncome('user', 'account')[0].amountCents, 5000);
+  assert.equal(vault.removeIncome('user', 'account', 'income'), true);
+  assert.deepEqual(vault.listIncome('user', 'account'), []);
+});

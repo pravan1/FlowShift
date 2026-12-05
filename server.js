@@ -21,21 +21,34 @@ const { explainScenario } = require('./lib/explain');
 const ORIGIN = 'http://localhost:8080';
 const ENVIRONMENT = 'https://digital.garden-fi.com';
 const REDIRECT = process.env.BANNO_REDIRECT_URI || `${ORIGIN}/auth/callback`;
+const GOOGLE_REDIRECT = `${ORIGIN}/auth/google/callback`;
 const SCOPES = 'openid https://api.banno.com/consumer/auth/accounts.readonly https://api.banno.com/consumer/auth/transactions.detail.readonly';
+
+function bannoSignInError(error) {
+  switch (error?.error) {
+    case 'invalid_client': return 'Banno rejected the application credentials. Check the Banno client ID and client secret, then restart FlowShift.';
+    case 'invalid_grant': return 'Banno rejected or expired the sign-in request. Return to FlowShift and start the bank connection again.';
+    case 'access_denied': return 'Banno sign-in or account consent was denied. Return to FlowShift to try again.';
+    case 'invalid_request': return 'Banno rejected the sign-in request. Check the registered callback and granted scopes.';
+    default: return 'Banno sign-in could not be verified. Restart the connection and check your Banno application credentials, callback, and permissions.';
+  }
+}
 
 function configError(env = process.env) {
   if (!env.BANNO_CLIENT_ID || !env.BANNO_CLIENT_SECRET) return 'Set BANNO_CLIENT_ID and BANNO_CLIENT_SECRET.';
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) return 'Set SESSION_SECRET to at least 32 characters.';
   if ((env.BANNO_REDIRECT_URI || `${ORIGIN}/auth/callback`) !== `${ORIGIN}/auth/callback`) return 'Register and use http://localhost:8080/auth/callback for this local server.';
+  if (Boolean(env.GOOGLE_CLIENT_ID) !== Boolean(env.GOOGLE_CLIENT_SECRET)) return 'Set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or neither.';
   return null;
 }
 
 function createApp(client, vault, options = {}) {
+  const googleClient = options.googleClient || null;
   // The injected store keeps tests isolated; the running server always uses a vault.
   if (!vault) {
     const data = new Map();
     const key = (u, a) => JSON.stringify([u, a]);
-    vault = { appendAudit: () => {}, getRules: () => ({ reserveCents: 0 }), list: (u, a) => structuredClone(data.get(key(u, a)) || []), add: (u, a, item) => { const items = data.get(key(u, a)) || []; items.push(item); data.set(key(u, a), items); }, remove: (u, a, id) => { const items = data.get(key(u, a)) || []; const index = items.findIndex(item => item.id === id); if (index < 0) return false; items.splice(index, 1); return true; } };
+    vault = { appendAudit: () => {}, getRules: () => ({ reserveCents: 0 }), listIncome: () => [], list: (u, a) => structuredClone(data.get(key(u, a)) || []), add: (u, a, item) => { const items = data.get(key(u, a)) || []; items.push(item); data.set(key(u, a), items); }, remove: (u, a, id) => { const items = data.get(key(u, a)) || []; const index = items.findIndex(item => item.id === id); if (index < 0) return false; items.splice(index, 1); return true; } };
   }
   const app = express();
   const refreshesInFlight = new Set();
@@ -55,6 +68,41 @@ function createApp(client, vault, options = {}) {
   app.use(express.json({ limit: '128kb' }));
   app.use(express.static(path.join(__dirname, 'static'), { index: 'index.html' }));
 
+  const googleSignedIn = req => Boolean(req.session.google && req.session.google.expiresAt > Date.now());
+  app.get('/auth/google', (req, res) => {
+    if (!googleClient) return res.status(503).send('Google sign-in is not configured.');
+    const state = generators.state(), nonce = generators.nonce(), verifier = generators.codeVerifier();
+    req.session.googleOAuth = { state, nonce, verifier };
+    req.session.save(err => {
+      if (err) return res.status(500).send('Unable to start Google sign-in.');
+      res.redirect(googleClient.authorizationUrl({ scope: 'openid email profile', redirect_uri: GOOGLE_REDIRECT, response_type: 'code', state, nonce, code_challenge: generators.codeChallenge(verifier), code_challenge_method: 'S256' }));
+    });
+  });
+  app.get('/auth/google/callback', async (req, res) => {
+    const pending = req.session.googleOAuth;
+    if (!googleClient || !pending) return res.status(400).send('Google sign-in session expired. Start again.');
+    delete req.session.googleOAuth;
+    try {
+      const tokens = await googleClient.callback(GOOGLE_REDIRECT, googleClient.callbackParams(req), { state: pending.state, nonce: pending.nonce, code_verifier: pending.verifier });
+      const claims = tokens.claims();
+      if (!claims.sub || !Number.isSafeInteger(claims.exp) || claims.exp * 1000 <= Date.now()) throw new Error('Invalid identity');
+      req.session.regenerate(err => {
+        if (err) return res.status(500).send('Unable to establish session.');
+        req.session.google = { sub: claims.sub, name: typeof claims.name === 'string' ? claims.name.slice(0, 120) : '', expiresAt: Math.min(claims.exp * 1000, Date.now() + 30 * 60 * 1000) };
+        req.session.appCsrf = crypto.randomBytes(32).toString('hex');
+        res.redirect('/');
+      });
+    } catch (_) { res.status(401).send('Google sign-in was denied or could not be verified. Start again.'); }
+  });
+  app.post('/auth/signout', (req, res) => {
+    if (!googleSignedIn(req) || req.get('origin') !== ORIGIN || req.get('x-csrf-token') !== req.session.appCsrf) return res.sendStatus(403);
+    req.session.destroy(() => { res.clearCookie('connect.sid'); res.sendStatus(204); });
+  });
+  app.use(['/auth/login', '/auth/callback', '/api/accounts'], (req, res, next) => {
+    if (googleClient && !googleSignedIn(req)) return res.status(401).json({ error: 'Sign in with Google first.' });
+    next();
+  });
+
   app.get('/auth/login', (req, res) => {
     const state = generators.state(), nonce = generators.nonce(), verifier = generators.codeVerifier();
     req.session.oauth = { state, nonce, verifier };
@@ -72,21 +120,26 @@ function createApp(client, vault, options = {}) {
       const tokens = await client.callback(REDIRECT, client.callbackParams(req), { state: pending.state, nonce: pending.nonce, code_verifier: pending.verifier });
       const claims = tokens.claims();
       if (!claims.sub || !tokens.access_token || !tokens.expires_at) throw new Error('Incomplete token response');
+      const google = req.session.google, appCsrf = req.session.appCsrf;
       req.session.regenerate(err => {
         if (err) return res.status(500).send('Unable to establish session.');
+        if (google) { req.session.google = google; req.session.appCsrf = appCsrf; }
         req.session.auth = { userId: claims.sub, accessToken: tokens.access_token, expiresAt: tokens.expires_at, csrf: crypto.randomBytes(32).toString('hex') };
         res.redirect('/');
       });
-    } catch (_) { res.status(401).send('Sign-in was denied or could not be verified. Start again.'); }
+    } catch (error) { res.status(401).send(bannoSignInError(error)); }
   });
   app.get('/api/session', (req, res) => {
     const auth = req.session.auth;
-    if (!auth || auth.expiresAt * 1000 <= Date.now()) return res.json({ connected: false, build: 3 });
-    res.json({ connected: true, csrf: auth.csrf, build: 3, expiresAt: Math.min(auth.expiresAt * 1000, req.session.cookie.expires?.getTime() || auth.expiresAt * 1000) });
+    const signedIn = googleSignedIn(req);
+    const identity = { googleConfigured: Boolean(googleClient), signedIn, name: signedIn ? req.session.google.name : '', appCsrf: signedIn ? req.session.appCsrf : undefined };
+    if (!auth || auth.expiresAt * 1000 <= Date.now() || (googleClient && !signedIn)) return res.json({ connected: false, build: 3, ...identity });
+    res.json({ connected: true, csrf: auth.csrf, build: 3, ...identity, expiresAt: Math.min(auth.expiresAt * 1000, req.session.cookie.expires?.getTime() || auth.expiresAt * 1000, signedIn ? req.session.google.expiresAt : Infinity) });
   });
   app.post('/auth/logout', (req, res) => {
     const auth = req.session.auth;
     if (!auth || req.get('origin') !== ORIGIN || req.get('x-csrf-token') !== auth.csrf) return res.sendStatus(403);
+    if (googleSignedIn(req)) { delete req.session.auth; return req.session.save(() => res.sendStatus(204)); }
     req.session.destroy(() => { res.clearCookie('connect.sid'); res.sendStatus(204); });
   });
   app.get('/api/accounts', async (req, res) => {
@@ -187,6 +240,47 @@ function createApp(client, vault, options = {}) {
   app.get('/api/accounts/:accountId/audit', authorizeAccount, (req, res) => {
     res.json({ events: vault.listAudit(req.session.auth.userId, req.params.accountId), mode: 'sandbox' });
   });
+  app.get('/api/accounts/:accountId/assistant', authorizeAccount, (req, res) => {
+    const user = req.session.auth.userId, account = req.params.accountId;
+    const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
+    const current = vault.sourceVersion(user, account);
+    res.json({ settings: vault.getAssistant(user, account), insights: vault.listInsights(user, account).map(item => ({ ...item, stale: item.sourceVersion !== current || item.forecastDigest !== last?.detail?.digest })) });
+  });
+  app.put('/api/accounts/:accountId/assistant', authorizeAccount, (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Choose whether automatic checks are enabled.' });
+    try { res.json({ settings: vault.setAssistant(req.session.auth.userId, req.params.accountId, req.body.enabled) }); }
+    catch (_) { res.status(500).json({ error: 'Could not save assistant settings.' }); }
+  });
+  app.post('/api/accounts/:accountId/assistant/scan', authorizeAccount, (req, res) => {
+    const user = req.session.auth.userId, account = req.params.accountId;
+    if (!vault.getAssistant(user, account).enabled) return res.status(409).json({ error: 'Enable automatic checks first.' });
+    const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
+    if (!last?.detail?.inputs || last.detail.sourceVersion !== vault.sourceVersion(user, account)) return res.json({ created: false, status: 'forecast_needed', message: 'Calculate a fresh draft forecast to enable checks.' });
+    try {
+      const { inputs, digest } = last.detail, rules = vault.getRules(user, account);
+      const result = forecast({ ...inputs, reserveCents: rules.reserveCents, inputsComplete: true });
+      const payroll = payrollPreview(result.days, inputs.events, rules.reserveCents);
+      const risk = payroll.find(item => item.shortfallCents > 0 || item.reserveGapCents > 0);
+      if (!risk && result.reserveGapCents === 0) return res.json({ created: false, status: 'no_risk', message: 'No reserve or payroll gap found in the last draft. It does not establish financial safety.' });
+      const kind = risk ? 'payroll' : 'reserve';
+      const id = crypto.createHash('sha256').update(JSON.stringify({ digest, sourceVersion: last.detail.sourceVersion, kind })).digest('hex');
+      const insight = { id, kind, status: 'pending', createdAt: new Date().toISOString(), sourceVersion: last.detail.sourceVersion, forecastDigest: digest,
+        title: risk ? 'Draft payroll funding needs review' : 'Draft reserve gap needs review',
+        detail: risk ? `Payroll on ${risk.date} may face a shortfall or reserve gap in your last draft.` : 'Your last draft falls below your entered reserve target.',
+        recommendation: 'Review the forecast and compare an expense timing change if you can safely move it. Payment dates, fees and eligibility are unverified.' };
+      const created = vault.addInsight(user, account, insight);
+      res.json({ created, status: 'risk_found', message: 'Draft insight is ready for review. No bank action was taken.' });
+    } catch (_) { res.status(500).json({ error: 'Could not check the draft forecast.' }); }
+  });
+  app.post('/api/accounts/:accountId/assistant/insights/:insightId/respond', authorizeAccount, (req, res) => {
+    if (!['approved_review', 'denied'].includes(req.body?.decision)) return res.status(400).json({ error: 'Choose approve review or deny.' });
+    const user = req.session.auth.userId, account = req.params.accountId, insight = vault.listInsights(user, account).find(item => item.id === req.params.insightId);
+    if (!insight) return res.sendStatus(404);
+    const last = vault.listAudit(user, account).findLast(item => item.type === 'forecast.previewed');
+    if (insight.sourceVersion !== vault.sourceVersion(user, account) || insight.forecastDigest !== last?.detail?.digest) return res.status(409).json({ error: 'This insight is out of date. Calculate a new forecast.' });
+    try { const updated = vault.respondInsight(user, account, insight.id, req.body.decision); if (!updated) return res.status(409).json({ error: 'This insight was already reviewed.' }); res.json({ insight: updated, note: 'Review decision recorded; no bank action was authorized.' }); }
+    catch (_) { res.status(500).json({ error: 'Could not record the decision.' }); }
+  });
   app.get('/api/accounts/:accountId/obligations', authorizeAccount, (req, res) => {
     res.json({ obligations: vault.list(req.session.auth.userId, req.params.accountId) });
   });
@@ -221,6 +315,26 @@ function createApp(client, vault, options = {}) {
     catch (_) { return res.status(500).json({ error: 'Could not remove this expense locally.' }); }
     res.sendStatus(204);
   });
+  app.get('/api/accounts/:accountId/income', authorizeAccount, (req, res) => {
+    res.json({ income: vault.listIncome(req.session.auth.userId, req.params.accountId) });
+  });
+  app.post('/api/accounts/:accountId/income', authorizeAccount, (req, res) => {
+    let values;
+    try { const { name, date, amountCents, cadence } = parseObligation(req.body); values = { name, date, amountCents, cadence }; }
+    catch (error) { return res.status(400).json({ error: error.message }); }
+    const income = { id: crypto.randomUUID(), ...values };
+    try { vault.addIncome(req.session.auth.userId, req.params.accountId, income); }
+    catch (_) { return res.status(500).json({ error: 'Could not save this income locally.' }); }
+    res.status(201).json({ income });
+  });
+  app.delete('/api/accounts/:accountId/income/:id', authorizeAccount, (req, res) => {
+    try { if (!vault.removeIncome(req.session.auth.userId, req.params.accountId, req.params.id)) return res.sendStatus(404); }
+    catch (_) { return res.status(500).json({ error: 'Could not remove this income locally.' }); }
+    res.sendStatus(204);
+  });
+  function incomeEvents(user, account, startDate, endDate) {
+    return (vault.listIncome?.(user, account) || []).flatMap(income => occurrences(income, startDate, endDate).map(date => ({ id: `income:${income.id}:${date}`, date, amountCents: income.amountCents, confirmed: true })));
+  }
   app.post('/api/accounts/:accountId/forecast-preview', authorizeAccount, (req, res) => {
     const { openingBalance, startDate } = req.body || {};
     let openingCents;
@@ -234,6 +348,7 @@ function createApp(client, vault, options = {}) {
     try {
       const obligations = vault.list(req.session.auth.userId, req.params.accountId);
       const events = obligations.flatMap(obligation => occurrences(obligation, startDate, endDate).map(date => ({ id: `${obligation.id}:${date}`, date, amountCents: -obligation.amountCents, category: obligation.category || 'other', confirmed: true })));
+      events.push(...incomeEvents(req.session.auth.userId, req.params.accountId, startDate, endDate));
       const result = forecast({ openingCents, reserveCents: 0, startDate, events, inputsComplete: true });
       // Record a digest, not raw account amounts, before returning the draft.
       const user = req.session.auth.userId, account = req.params.accountId;
@@ -259,15 +374,53 @@ function createApp(client, vault, options = {}) {
       const obligations = vault.list(req.session.auth.userId, req.params.accountId), chosen = obligations.find(item => item.id === obligationId);
       if (!chosen || chosen.category === 'payroll' || chosen.managedExternally) return res.status(400).json({ error: 'Choose an expense you control; payroll and external auto-debits cannot be moved.' });
       const events = obligations.flatMap(obligation => occurrences(obligation, startDate, endDate).map(date => ({ id: `${obligation.id}:${date}`, date, amountCents: -obligation.amountCents, confirmed: true })));
+      events.push(...incomeEvents(req.session.auth.userId, req.params.accountId, startDate, endDate));
       const occurrence = events.find(event => event.id.startsWith(`${chosen.id}:`));
       if (!occurrence) return res.status(400).json({ error: 'This expense has no occurrence in the selected window.' });
       const changed = events.map(event => event.id === occurrence.id ? { ...event, date: newDate } : event);
       const baseline = forecast({ openingCents, reserveCents: 0, startDate, events, inputsComplete: true });
       const scenario = forecast({ openingCents, reserveCents: 0, startDate, events: changed, inputsComplete: true });
+      const user = req.session.auth.userId, account = req.params.accountId, sourceVersion = vault.sourceVersion(user, account);
+      let simulation = null;
+      if (req.body.prepareSimulation === true) {
+        if (req.body.expectedSourceVersion !== sourceVersion) return res.status(409).json({ error: 'Expenses, income or rules changed. Compare again before preparing the simulation.' });
+        if (newDate === occurrence.date) return res.status(400).json({ error: 'Choose a different date for the simulation.' });
+        const plan = { kind: 'what-if-simulation-only', sourceVersion, expiresAt: Date.now() + 10 * 60 * 1000,
+          comparison: { openingCents, startDate, originalDate: occurrence.date, newDate, baselineMinimumCents: baseline.minimumCents, scenarioMinimumCents: scenario.minimumCents },
+          actions: [{ id: crypto.randomUUID(), obligationId: occurrence.id, name: chosen.name, date: newDate, amountCents: chosen.amountCents, feeCents: 0, dependsOn: [] }] };
+        simulation = vault.savePlan(user, account, plan);
+      }
       const digest = crypto.createHash('sha256').update(JSON.stringify({ openingCents, startDate, events, obligationId, newDate })).digest('hex');
       vault.appendAudit(req.session.auth.userId, req.params.accountId, 'scenario.previewed', { digest, model: 'deterministic-draft-v1', inputs: { openingCents, startDate, events, obligationId, newDate }, result: { baselineMinimumCents: baseline.minimumCents, scenarioMinimumCents: scenario.minimumCents } });
-      res.json({ mode: 'draft', originalDate: occurrence.date, newDate, baseline: { days: baseline.days, minimumCents: baseline.minimumCents }, scenario: { days: scenario.days, minimumCents: scenario.minimumCents }, differenceCents: scenario.minimumCents - baseline.minimumCents, explanation: explainScenario({ originalDate: occurrence.date, newDate, baselineMinimumCents: baseline.minimumCents, scenarioMinimumCents: scenario.minimumCents }), note: 'Draft only; timing and fees are not verified and no action is scheduled.' });
+      res.json({ mode: 'draft', sourceVersion, simulation, originalDate: occurrence.date, newDate, baseline: { days: baseline.days, minimumCents: baseline.minimumCents }, scenario: { days: scenario.days, minimumCents: scenario.minimumCents }, differenceCents: scenario.minimumCents - baseline.minimumCents, explanation: explainScenario({ originalDate: occurrence.date, newDate, baselineMinimumCents: baseline.minimumCents, scenarioMinimumCents: scenario.minimumCents }), note: 'Draft only; timing and fees are not verified and no payment is scheduled.' });
     } catch (_) { res.status(400).json({ error: 'Unable to compare this draft.' }); }
+  });
+  app.post('/api/accounts/:accountId/timing-suggestion', authorizeAccount, (req, res) => {
+    const { openingBalance, startDate, obligationId, latestDate } = req.body || {};
+    const validDate = value => { if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false; const d = new Date(`${value}T00:00:00Z`); return Number.isFinite(d.valueOf()) && d.toISOString().slice(0, 10) === value; };
+    let openingCents;
+    try { openingCents = parseCents(openingBalance); } catch (_) { return res.status(400).json({ error: 'Enter a valid opening balance.' }); }
+    if (!validDate(startDate) || !validDate(latestDate) || typeof obligationId !== 'string') return res.status(400).json({ error: 'Choose a start date, expense, and latest acceptable date.' });
+    const start = Date.parse(`${startDate}T00:00:00Z`), end = new Date(start + 13 * 86400000);
+    if (end.getUTCFullYear() > 9999 || latestDate < startDate || latestDate > end.toISOString().slice(0, 10)) return res.status(400).json({ error: 'Latest acceptable date must be within the 14-day window.' });
+    try {
+      const user = req.session.auth.userId, account = req.params.accountId, endDate = end.toISOString().slice(0, 10);
+      const obligations = vault.list(user, account), chosen = obligations.find(item => item.id === obligationId);
+      if (!chosen || chosen.category === 'payroll' || chosen.managedExternally) return res.status(400).json({ error: 'Choose an expense you control; payroll and automatic debits cannot be moved.' });
+      const events = obligations.flatMap(item => occurrences(item, startDate, endDate).map(date => ({ id: `${item.id}:${date}`, date, amountCents: -item.amountCents, confirmed: true })));
+      events.push(...incomeEvents(user, account, startDate, endDate));
+      const original = events.find(event => event.id.startsWith(`${chosen.id}:`));
+      if (!original || latestDate < original.date) return res.status(400).json({ error: 'Choose a latest date on or after the expense date within this forecast.' });
+      let best = null;
+      for (let time = Date.parse(`${original.date}T00:00:00Z`); time <= Date.parse(`${latestDate}T00:00:00Z`); time += 86400000) {
+        const date = new Date(time).toISOString().slice(0, 10), changed = events.map(event => event.id === original.id ? { ...event, date } : event);
+        const result = forecast({ openingCents, reserveCents: 0, startDate, events: changed, inputsComplete: true });
+        if (!best || result.minimumCents > best.minimumCents) best = { date, minimumCents: result.minimumCents };
+      }
+      const baseline = forecast({ openingCents, reserveCents: 0, startDate, events, inputsComplete: true });
+      vault.appendAudit(user, account, 'timing.suggested', { originalDate: original.date, latestDate, suggestedDate: best.date, baselineMinimumCents: baseline.minimumCents, suggestedMinimumCents: best.minimumCents });
+      res.json({ mode: 'draft', originalDate: original.date, latestDate, suggestedDate: best.date, baselineMinimumCents: baseline.minimumCents, suggestedMinimumCents: best.minimumCents, note: 'User-entered flexibility only. Fees, due dates and payment eligibility are not verified; this does not schedule a payment.' });
+    } catch (_) { res.status(400).json({ error: 'Unable to suggest timing from the entered information.' }); }
   });
   async function readHistory(auth, accountId) {
     const today = new Date().toISOString().slice(0, 10);
@@ -339,6 +492,23 @@ function createApp(client, vault, options = {}) {
     try { const plan = vault.approvePlan(req.session.auth.userId, req.params.accountId, req.params.planId, req.body.planHash, Date.now()); res.json({ mode: 'simulation', plan }); }
     catch (error) { res.status(409).json({ error: error.message }); }
   });
+  // Separate from verified-plan approval: this records a fictional outcome only.
+  app.post('/api/accounts/:accountId/simulations/:planId/demo-approve', authorizeAccount, (req, res) => {
+    if (req.body?.confirmSimulation !== true || typeof req.body?.planHash !== 'string') return res.status(400).json({ error: 'Confirm the simulation and review the exact plan.' });
+    const user = req.session.auth.userId, account = req.params.accountId;
+    const record = vault.listPlans(user, account).find(item => item.id === req.params.planId);
+    if (!record || record.plan.kind !== 'what-if-simulation-only') return res.sendStatus(404);
+    try { const plan = vault.approvePlan(user, account, record.id, req.body.planHash, Date.now()); res.json({ mode: 'simulation', plan, note: 'Simulation only. No bank instruction or payment was sent.' }); }
+    catch (error) { res.status(409).json({ error: error.message }); }
+  });
+  app.post('/api/accounts/:accountId/simulations/:planId/demo-outcome', authorizeAccount, (req, res) => {
+    if (req.body?.confirmSimulation !== true || !['settled', 'failed', 'unknown'].includes(req.body?.outcome) || typeof req.body?.actionId !== 'string') return res.status(400).json({ error: 'Choose and confirm a simulated outcome.' });
+    const user = req.session.auth.userId, account = req.params.accountId;
+    const record = vault.listPlans(user, account).find(item => item.id === req.params.planId);
+    if (!record || record.plan.kind !== 'what-if-simulation-only') return res.sendStatus(404);
+    try { const plan = vault.updateSimulation(user, account, record.id, req.body.actionId, req.body.outcome); res.json({ mode: 'simulation', plan, note: 'Simulation only. No bank instruction or payment was sent.' }); }
+    catch (error) { res.status(409).json({ error: error.message }); }
+  });
   app.post('/api/accounts/:accountId/simulations/:planId/actions/:actionId', authorizeAccount, (req, res) => {
     if (!['settled', 'failed', 'unknown', 'cancelled', 'reconcile_settled', 'reconcile_failed'].includes(req.body?.outcome)) return res.status(400).json({ error: 'Choose a valid simulated outcome.' });
     if (!['cancelled', 'reconcile_settled', 'reconcile_failed'].includes(req.body.outcome) && !planIsReady(req)) return res.status(409).json({ error: 'Simulation requires verified, fresh bank and forecast inputs.' });
@@ -385,7 +555,12 @@ async function start() {
   const issuer = await Issuer.discover(`${ENVIRONMENT}/a/consumer/api/v0/oidc`);
   const client = new issuer.Client({ client_id: process.env.BANNO_CLIENT_ID, client_secret: process.env.BANNO_CLIENT_SECRET,
     redirect_uris: [REDIRECT], response_types: ['code'], token_endpoint_auth_method: 'client_secret_post', id_token_signed_response_alg: 'ES256' });
-  createApp(client, vault).listen(8080, '127.0.0.1', () => console.log(`FlowShift local development: ${ORIGIN}`));
+  let googleClient = null;
+  if (process.env.GOOGLE_CLIENT_ID) {
+    const googleIssuer = await Issuer.discover('https://accounts.google.com/.well-known/openid-configuration');
+    googleClient = new googleIssuer.Client({ client_id: process.env.GOOGLE_CLIENT_ID, client_secret: process.env.GOOGLE_CLIENT_SECRET, redirect_uris: [GOOGLE_REDIRECT], response_types: ['code'], token_endpoint_auth_method: 'client_secret_post' });
+  }
+  createApp(client, vault, { googleClient }).listen(8080, '127.0.0.1', () => console.log(`FlowShift local development: ${ORIGIN}`));
 }
 if (require.main === module) start().catch(err => { console.error(`Cannot start: ${err.message}`); process.exitCode = 1; });
-module.exports = { createApp, configError };
+module.exports = { createApp, configError, bannoSignInError };
