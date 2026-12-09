@@ -13,6 +13,11 @@ function showWorkspace() { $('#sign-in-screen').hidden = true; $('.app').hidden 
 function showGoogleUnavailable() { const button = $('#google-login'); button.hidden = false; button.removeAttribute('href'); button.setAttribute('aria-disabled', 'true'); }
 let csrfToken, selectedAccount, editingExpenseId = null, rulesVersion = 0, selectionVersion = 0, transactionVersion = 0, activeFilter = 'all', draftAlerts = [], lastFreshness, safetyReady = false, expiryTimer, reviewedScenario = null, assistantEnabled = false, assistantScanning = false, chimeEnabled = true, audioContext;
 let connectionMode = 'connect';
+let seenAssistantInsights = new Set();
+const assistantBadge = document.createElement('span');
+assistantBadge.className = 'assistant-badge'; assistantBadge.hidden = true;
+document.querySelector('[data-view="overview"]').append(assistantBadge);
+function resetAssistantNotice() { seenAssistantInsights = new Set(); $('#assistant-popup').hidden = true; assistantBadge.hidden = true; }
 const ACCOUNT_CONTROLS = '#assistant-form input, #assistant-form button, #assistant-check, #notification-enable, #income-form input, #income-form select, #income-form button, #obligation-form input, #obligation-form select, #obligation-form button, #forecast-form input, #forecast-form button, #scenario-form input, #scenario-form select, #scenario-form button, #simulation-form input, #simulation-form button, #rules-form input, #rules-form button, #suggestions-button, #audit-refresh, #receipt-export, #refresh-transactions, #refresh-accounts, #quality-check';
 for (const view of ['bills', 'forecast', 'scenarios', 'rules', 'activity']) {
   const heading = $(`#view-${view} .section-heading`), notice = document.createElement('div'), message = document.createElement('span'), link = document.createElement('a');
@@ -29,6 +34,7 @@ function setAccountControls(enabled) {
 }
 setAccountControls(false);
 function clearAccountContext() {
+  resetAssistantNotice();
   clearTimeout(expiryTimer); selectedAccount = null; connectionMode = 'reauth'; reviewedScenario = null; assistantEnabled = false; safetyReady = false; editingExpenseId = null; draftAlerts = []; renderFeed(); selectionVersion++; transactionVersion++; setAccountControls(false);
   $('#assistant-list').replaceChildren(); $('#assistant-status').textContent = 'Connect an account to set up assistant checks.'; $('#assistant-enabled').checked = false;
   const select = $('#account-select'); select.replaceChildren(); const option = document.createElement('option'); option.textContent = 'Connect an account'; select.append(option); select.disabled = true; select.onchange = null;
@@ -55,6 +61,16 @@ function showView(view) {
   if (view === 'savings' && selectedAccount) loadReceipt();
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
+function openAssistant() {
+  $('#assistant-popup').hidden = true;
+  showView('overview');
+  const card = $('.assistant-card');
+  card.setAttribute('tabindex', '-1'); card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+$('#assistant-popup-review').addEventListener('click', openAssistant);
+$('#assistant-popup-dismiss').addEventListener('click', () => { $('#assistant-popup').hidden = true; });
+document.querySelectorAll('.assistant-review-link').forEach(button => button.addEventListener('click', openAssistant));
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
 document.querySelectorAll('[data-goto]').forEach(button => button.addEventListener('click', () => showView(button.dataset.goto)));
 document.querySelector('.brand').addEventListener('click', event => { event.preventDefault(); showView('overview'); });
@@ -132,6 +148,7 @@ $('#refresh-accounts').onclick = async () => {
 };
 
 async function selectAccount(account) {
+  resetAssistantNotice();
   selectedAccount = account; assistantEnabled = false; $('#assistant-list').replaceChildren(); safetyReady = false; draftAlerts = []; renderFeed(); setAccountControls(true); const version = ++selectionVersion; transactionVersion++;
   $('#obligations').hidden = false; $('#forecast-preview').hidden = false; $('#obligation-account').textContent = `Account: ${account.name}`;
   resetExpenseForm(); $('#income-form').reset(); $('#income-list').replaceChildren(); $('#forecast-form').reset(); $('#scenario-form').reset(); $('#simulation-form').reset(); $('#rules-form').reset(); rulesVersion = 0;
@@ -164,15 +181,28 @@ async function loadAssistant(version = selectionVersion) {
     assistantEnabled = data.settings.enabled; chimeEnabled = data.settings.chimeEnabled !== false; $('#assistant-enabled').checked = assistantEnabled; $('#assistant-chime').checked = chimeEnabled;
     $('#assistant-settings-status').textContent = assistantEnabled ? 'Automatic draft checks are on while FlowShift is running and your sessions are valid.' : 'Automatic checks are off.';
     const list = $('#assistant-list'); list.replaceChildren(); const pending = data.insights.filter(item => item.status === 'pending');
-    $('#assistant-status').textContent = pending.length ? `${pending.length} draft insight(s) to review.` : assistantEnabled ? 'No insights awaiting review. Checks use your latest draft.' : 'Turn on assistant checks in Rules & autopilot.';
-    for (const insight of pending.slice().reverse()) {
+    const actionable = pending.filter(item => !item.stale);
+    const newInsights = actionable.filter(item => !seenAssistantInsights.has(item.id));
+    for (const item of actionable) seenAssistantInsights.add(item.id);
+    assistantBadge.textContent = String(actionable.length); assistantBadge.hidden = !actionable.length;
+    assistantBadge.setAttribute('aria-label', `${actionable.length} assistant insights to review`);
+    if (!actionable.length) $('#assistant-popup').hidden = true;
+    if (newInsights.length) {
+      const latest = newInsights[newInsights.length - 1];
+      $('#assistant-popup-title').textContent = latest.kind === 'improved' ? 'Your draft has an update' : 'Your assistant found something to review';
+      $('#assistant-popup-message').textContent = latest.title;
+      $('#assistant-popup').hidden = false;
+    }
+    const reviewed = data.insights.filter(item => item.status === 'approved_review').slice(-5);
+    $('#assistant-status').textContent = pending.length ? `${pending.length} draft insight(s) to review.` : reviewed.length ? 'No insights awaiting review. Your recent reviewed insights are shown below.' : assistantEnabled ? 'No insights awaiting review. Checks use your latest draft.' : 'Turn on assistant checks in Rules & autopilot.';
+    for (const insight of [...pending.slice().reverse(), ...reviewed.reverse()]) {
       const row = document.createElement('li'), content = document.createElement('div'), title = document.createElement('strong'), detail = document.createElement('p'), controls = document.createElement('span');
       row.classList.add(insight.kind === 'improved' ? 'insight-good' : 'insight-attention');
-      title.textContent = `${insight.kind === 'improved' ? '✓ IMPROVED · ' : '● ATTENTION · '}${insight.title}`;
+      title.textContent = `${insight.status === 'approved_review' ? 'REVIEWED · ' : insight.kind === 'improved' ? '✓ IMPROVED · ' : '● ATTENTION · '}${insight.title}`;
       const proposalText = insight.proposal ? ` Draft option: move ${insight.proposal.name} from ${insight.proposal.originalDate} to ${insight.proposal.newDate}; the draft low point changes from ${money(insight.proposal.baselineMinimumCents)} to ${money(insight.proposal.minimumCents)}.` : '';
-      detail.textContent = `${insight.detail} ${insight.stale ? 'This insight is out of date; calculate a new draft.' : insight.recommendation + proposalText}`;
+      detail.textContent = `${insight.detail} ${insight.recommendation}${proposalText}${insight.stale ? ' This insight is out of date; calculate a new draft before acting.' : ''}`;
       content.append(title, detail); controls.className = 'row-actions';
-      for (const [decision, text] of [['approved_review', 'Approve review'], ['denied', 'Deny']]) {
+      for (const [decision, text] of insight.status === 'pending' ? [['approved_review', 'Approve review'], ['denied', 'Deny']] : []) {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'link-button'; button.textContent = text; button.disabled = insight.stale;
         button.onclick = async () => { button.disabled = true; try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant/insights/${encodeURIComponent(insight.id)}/respond`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ decision }) }); const result = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-status').textContent = result.error || 'Could not record your decision.'; button.disabled = false; return; } await loadAssistant(version); if (decision === 'approved_review') { if (insight.proposal) { showView('scenarios'); $('#scenario-balance').value = dollars(insight.draftOpeningCents); $('#scenario-start').value = insight.draftStartDate; $('#scenario-expense').value = insight.proposal.obligationId; $('#scenario-date').value = insight.proposal.newDate; $('#scenario-latest').value = insight.proposal.latestMoveDate; $('#scenario-form').requestSubmit(); } else showView('forecast'); } } catch (_) { if (version === selectionVersion) { $('#assistant-status').textContent = 'Could not record your decision.'; button.disabled = false; } } };
         controls.append(button);
@@ -312,6 +342,8 @@ $('#forecast-form').addEventListener('submit', async event => {
     if (!$('#scenario-balance').value) $('#scenario-balance').value = $('#opening-balance').value;
     $('#scenario-start').value = $('#forecast-date').value;
     $('#forecast-status').textContent = `Draft low point: ${money(data.minimumCents)}. Includes ${data.eventCount} entered cash event(s).`; $('#forecast-result').hidden = false;
+    const lastDay = data.days[data.days.length - 1];
+    $('#forecast-explanation').textContent = `With the opening balance and cash events you entered, the lowest point in this draft is ${money(data.minimumCents)}${lastDay ? ` and the balance on ${lastDay.date} is ${money(lastDay.closingCents)}` : ''}. This is a draft; pending transactions, fees, unentered activity and uncertain payment timing are not included.`;
     const payrollList = $('#payroll-list'); payrollList.replaceChildren();
     for (const item of data.payroll) { const row = document.createElement('li'); row.textContent = `${item.date} · ${item.count} payroll obligation(s) · projected balance ${money(item.projectedCents)} · possible shortfall ${money(item.shortfallCents)} · reserve gap ${money(item.reserveGapCents)}`; payrollList.append(row); }
     draftAlerts = data.payroll.filter(item => item.shortfallCents > 0 || item.reserveGapCents > 0); renderFeed();
@@ -354,6 +386,9 @@ $('#scenario-form').addEventListener('submit', async event => {
     drawChart('#scenario-chart', [{ label: 'Current draft', days: data.baseline.days }, { label: 'Changed draft', days: data.scenario.days }]);
     reviewedScenario = { body, sourceVersion: data.sourceVersion, accountId: account.id, version }; $('#prepare-scenario').disabled = data.originalDate === data.newDate;
     $('#scenario-summary').textContent = `Current low point: ${money(data.baseline.minimumCents)} · Changed low point: ${money(data.scenario.minimumCents)}. ${data.explanation}`;
+    const baselineEnd = data.baseline.days.at(-1), changedEnd = data.scenario.days.at(-1);
+    const endText = baselineEnd && changedEnd ? baselineEnd.closingCents === changedEnd.closingCents ? `Both drafts end on ${baselineEnd.date} at ${money(baselineEnd.closingCents)}.` : `On ${baselineEnd.date}, the current draft ends at ${money(baselineEnd.closingCents)} and the changed draft ends at ${money(changedEnd.closingCents)}.` : '';
+    $('#scenario-explanation').textContent = `${data.explanation} ${endText} This compares timing using your entered assumptions; it does not verify the payment date, fees or income.`;
     $('#scenario-status').textContent = data.explanation; $('#scenario-result').hidden = false;
   } catch (_) { if (version === selectionVersion) $('#scenario-status').textContent = 'Could not compare scenarios.'; }
 });
