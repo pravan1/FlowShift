@@ -172,7 +172,7 @@ async function selectAccount(account) {
   if (!$('#view-savings').hidden) await loadReceipt();
 }
 
-async function loadAssistant(version = selectionVersion) {
+async function loadAssistant(version = selectionVersion, { remind = false } = {}) {
   const account = selectedAccount; if (!account) return;
   try {
     const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant`); if (version !== selectionVersion) return;
@@ -187,8 +187,8 @@ async function loadAssistant(version = selectionVersion) {
     assistantBadge.textContent = String(actionable.length); assistantBadge.hidden = !actionable.length;
     assistantBadge.setAttribute('aria-label', `${actionable.length} assistant insights to review`);
     if (!actionable.length) $('#assistant-popup').hidden = true;
-    if (newInsights.length) {
-      const latest = newInsights[newInsights.length - 1];
+    if (newInsights.length || (remind && actionable.length)) {
+      const latest = (newInsights.length ? newInsights : actionable).at(-1);
       $('#assistant-popup-title').textContent = latest.kind === 'improved' ? 'Your draft has an update' : 'Your assistant found something to review';
       $('#assistant-popup-message').textContent = latest.title;
       $('#assistant-popup').hidden = false;
@@ -209,19 +209,39 @@ async function loadAssistant(version = selectionVersion) {
       }
       row.append(content, controls); list.append(row);
     }
+    return { actionableCount: actionable.length, reviewedCount: reviewed.length };
   } catch (_) { if (version === selectionVersion) $('#assistant-status').textContent = 'Could not load assistant checks.'; }
 }
-async function scanAssistant() {
-  const account = selectedAccount, version = selectionVersion; if (!account || !assistantEnabled || assistantScanning) return;
+let assistantScanWaiter;
+async function scanAssistant({ announce = false } = {}) {
+  const account = selectedAccount, version = selectionVersion; if (!account || !assistantEnabled) return;
+  if (assistantScanning) {
+    if (!announce) return;
+    await assistantScanWaiter;
+    if (version !== selectionVersion || !assistantEnabled) return;
+    return scanAssistant({ announce: true });
+  }
   assistantScanning = true;
+  let finishScan;
+  assistantScanWaiter = new Promise(resolve => { finishScan = resolve; });
+  if (announce) $('#assistant-status').textContent = 'Checking your latest draft…';
   try {
     const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant/scan`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: '{}' });
     const data = await response.json(); if (version !== selectionVersion) return;
     if (!response.ok) { $('#assistant-status').textContent = data.error || 'Could not run assistant checks.'; return; }
     if (data.created) { if (chimeEnabled) playChime(data.kind === 'improved'); try { if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification('FlowShift', { body: data.kind === 'improved' ? 'Your draft outlook changed. Review the update.' : 'A draft cash-flow insight needs your review.' }); } catch (_) { /* In-app insights still work when notifications are blocked. */ } }
-    await loadAssistant(version); if (!data.created && data.status === 'forecast_needed') $('#assistant-status').textContent = data.message;
+    const result = await loadAssistant(version, { remind: announce });
+    if (version !== selectionVersion || !result) return;
+    if (data.status === 'forecast_needed') $('#assistant-status').textContent = data.message;
+    if (announce && !result.actionableCount) {
+      const message = data.status === 'risk_found' ? 'This draft has a risk that was already reviewed or dismissed. A changed draft may produce a new insight.' : data.message;
+      $('#assistant-status').textContent = message;
+      $('#assistant-popup-title').textContent = 'Assistant check complete';
+      $('#assistant-popup-message').textContent = message;
+      $('#assistant-popup').hidden = false;
+    }
   } catch (_) { if (version === selectionVersion) $('#assistant-status').textContent = 'Could not run assistant checks.'; }
-  finally { assistantScanning = false; }
+  finally { assistantScanning = false; finishScan(); }
 }
 $('#assistant-form').addEventListener('submit', async event => {
   event.preventDefault(); const account = selectedAccount, version = selectionVersion; if (!account) return;
@@ -230,13 +250,14 @@ $('#assistant-form').addEventListener('submit', async event => {
   try { const response = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}/assistant`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ enabled: $('#assistant-enabled').checked, chimeEnabled: $('#assistant-chime').checked }) }); const data = await response.json(); if (version !== selectionVersion) return; if (!response.ok) { $('#assistant-settings-status').textContent = data.error || 'Could not save settings.'; return; } assistantEnabled = data.settings.enabled; chimeEnabled = data.settings.chimeEnabled; await loadAssistant(version); if (assistantEnabled) scanAssistant(); }
   catch (_) { if (version === selectionVersion) $('#assistant-settings-status').textContent = 'Could not save settings.'; }
 });
-$('#assistant-check').onclick = () => { if (assistantEnabled) scanAssistant(); else $('#assistant-status').textContent = 'Turn on assistant checks in Rules & autopilot first.'; };
+$('#assistant-check').onclick = () => { if (assistantEnabled) scanAssistant({ announce: true }); else $('#assistant-status').textContent = 'Turn on assistant checks in Rules & autopilot first.'; };
 $('#notification-enable').onclick = async () => { if (typeof Notification === 'undefined') { $('#assistant-status').textContent = 'Browser notifications are not supported here.'; return; } try { const permission = await Notification.requestPermission(); $('#assistant-status').textContent = permission === 'granted' ? 'Browser alerts enabled while FlowShift is open.' : 'Browser alerts were not enabled; in-app insights remain available.'; } catch (_) { $('#assistant-status').textContent = 'Browser alerts could not be enabled.'; } };
 function unlockChime() { try { const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return Promise.resolve(); audioContext ||= new Audio(); return audioContext.state !== 'running' ? audioContext.resume().catch(() => {}) : Promise.resolve(); } catch (_) { return Promise.resolve(); } }
 function playChime(good = false) { try { if (!audioContext || audioContext.state !== 'running') return; const now = audioContext.currentTime; for (const [offset, frequency] of [[0, good ? 660 : 520], [0.17, good ? 880 : 660]]) { const oscillator = audioContext.createOscillator(), gain = audioContext.createGain(); oscillator.type = 'sine'; oscillator.frequency.value = frequency; gain.gain.setValueAtTime(0.0001, now + offset); gain.gain.exponentialRampToValueAtTime(0.08, now + offset + 0.02); gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.22); oscillator.connect(gain).connect(audioContext.destination); oscillator.start(now + offset); oscillator.stop(now + offset + 0.23); } } catch (_) { /* A blocked chime must not block insights. */ } }
 document.addEventListener('pointerdown', () => { if (assistantEnabled && chimeEnabled && (!audioContext || audioContext.state !== 'running')) unlockChime(); });
 for (const control of ['#assistant-enabled', '#assistant-chime']) $(control).addEventListener('change', () => $('#assistant-form').requestSubmit());
-setInterval(() => { if (assistantEnabled) scanAssistant(); }, 5 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && assistantEnabled) scanAssistant(); });
+setInterval(() => { if (!document.hidden && assistantEnabled) scanAssistant(); }, 60 * 1000);
 async function loadSafety(version = selectionVersion) {
   if (!selectedAccount) return; const account = selectedAccount;
   $('#safety-amount').textContent = 'Unavailable'; $('#safety-explanation').textContent = 'Checking required inputs…';
@@ -349,7 +370,7 @@ $('#forecast-form').addEventListener('submit', async event => {
     draftAlerts = data.payroll.filter(item => item.shortfallCents > 0 || item.reserveGapCents > 0); renderFeed();
     $('#payroll-headline').textContent = data.payroll.some(item => item.shortfallCents > 0) ? 'Potential risk' : 'Unverified';
     $('#payroll-status').textContent = data.payroll.length ? 'Draft only. Other debits are assumed before payroll; unentered activity and funding times are not verified.' : 'No payroll entered in this draft. This does not establish payroll safety.';
-    if (assistantEnabled) scanAssistant();
+    if (assistantEnabled) scanAssistant({ announce: true });
   } catch (_) { if (version === selectionVersion) $('#forecast-status').textContent = 'Could not calculate the draft.'; }
 });
 document.querySelectorAll('#forecast-form input').forEach(input => input.addEventListener('input', invalidateForecast));
